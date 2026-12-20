@@ -39,6 +39,26 @@ constructs a DataFrame indexed by experiment, exposure time, and frame.
 `event_widths` the number of detector columns each event crossed.
 `ProjectedEvents(column_charges_adu, event_widths)` rebuilds the measurement.
 
+`library_event` marks the 1,251 events (4,276 charges) from which the results
+reported in the paper built the particle charges. The other 1,214 were held
+out, and the test events were drawn from them. A benchmark that takes its
+test events from this file must therefore build its charges from the marked
+events alone:
+
+```python
+keep = saved["library_event"]
+library = ProjectedEvents(
+    saved["column_charges_adu"][np.repeat(keep, saved["event_widths"])],
+    saved["event_widths"][keep],
+)
+```
+
+Those results took the event rate from a line fitted to row-summed dark stacks
+at six exposures, 100 ms to 5 s:
+`EventRate(0.0, 0.02680696758692799, 0.00010473397570171764, detector_columns=2000)`.
+Only the 1 s stack is included here, so the example measures the rate in that
+stack instead: 0.028 events per frame, against 0.0268 from the line.
+
 ## Sanitization
 
 The image stores are exact detector crops, and the row-summed stores are exact

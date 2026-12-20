@@ -19,6 +19,7 @@ from __future__ import annotations
 import sys
 import traceback
 import warnings
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +41,12 @@ from racer_raman import calibration as cal  # noqa: E402
 SATURATION = 65535.0
 ROWS, COLUMNS, FRAMES = 24, 40, 40
 PEDESTAL = 600.0
+
+# The fixtures are short so that they run quickly, and their noise is bounded
+# so that none of it can pass as an event.  The warning that a short stack
+# earns is checked in its own test and silenced everywhere else.
+SHORT_STACK = "the noise scale of an image-mode dark stack"
+warnings.filterwarnings("ignore", message=SHORT_STACK)
 
 # above the growth threshold of a pixel but below its seed threshold
 FAINT = 8.0
@@ -72,6 +79,7 @@ def _dark_image_stack(
     seed: int = 7,
     *,
     frames: int = FRAMES,
+    rows: int = ROWS,
     columns: int = COLUMNS,
     pedestal: float = PEDESTAL,
     planted: dict | None = None,
@@ -80,7 +88,7 @@ def _dark_image_stack(
     """Whole-number dark frames whose noise never reaches the growth threshold."""
 
     rng = np.random.default_rng(seed)
-    stack = pedestal + rng.integers(-2, 3, (frames, ROWS, columns)).astype(float)
+    stack = pedestal + rng.integers(-2, 3, (frames, rows, columns)).astype(float)
     for frame, pixels in (PLANTED if planted is None else planted).items():
         for row, column, charge in pixels:
             stack[frame, row, column] += charge
@@ -181,6 +189,125 @@ def test_projected_events_are_those_of_the_method_of_record() -> None:
                                      pilot_frames=11)
     assert np.array_equal(events.event_widths, widths)
     assert np.array_equal(events.column_charges_adu, charges)
+
+
+def test_detector_rows_beyond_the_last_full_block_are_measured_too() -> None:
+    """The dark level is read eight rows at a time; 21 rows leave five over."""
+
+    rows = 21
+    assert rows % cal._PILOT_ROW_BLOCK != 0
+    planted = {
+        6: [(3, 10, 400.0)],                       # in the first block
+        11: [(18, 20, 500.0), (19, 21, 300.0)],    # in the rows left over
+    }
+    stack = _dark_image_stack(rows=rows, pedestal=3000.0, planted=planted,
+                              saturated={})
+    master, sigma = cal._image_event_scale(
+        stack, pilot_frames=300, minimum_sigma_adu=0.5)
+    assert master.shape == sigma.shape == (rows, COLUMNS)
+    # a row that was never filled would not hold the dark level
+    assert np.all(np.abs(master - 3000.0) <= 2.0)
+    assert np.all((sigma >= 0.5) & (sigma < 5.0))
+    events = project_image_events(stack)
+    charges, widths = _record_events(stack)
+    assert events.event_widths.tolist() == widths.tolist() == [1, 2]
+    assert np.array_equal(events.column_charges_adu, charges)
+
+
+def test_a_short_stack_warns_that_noise_passes_as_events() -> None:
+    def warned(*stacks, **keywords) -> list:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            project_image_events(*stacks, **keywords)
+        return [item for item in caught if SHORT_STACK in str(item.message)]
+
+    short = _dark_image_stack()                      # 40 frames
+    full = _dark_image_stack(frames=300)
+    found = warned(short)
+    assert len(found) == 1 and issubclass(found[0].category, UserWarning)
+    assert "rests on 40 frames" in str(found[0].message)
+    # the warning names the line that called the package, not the package
+    assert Path(found[0].filename).name == Path(__file__).name
+    assert not warned(full)
+    assert not warned(_dark_image_stack(frames=320))
+    # a thin pilot is as short as a short stack
+    assert "rests on 11 frames" in str(warned(full, pilot_frames=11)[0].message)
+    assert "rests on 299 frames" in str(warned(full, pilot_frames=299)[0].message)
+    # one warning for the shortest of the stacks
+    found = warned(full, short, _dark_image_stack(seed=3, frames=31))
+    assert len(found) == 1 and "rests on 31 frames" in str(found[0].message)
+
+    # what the warning is about: frames that hold read noise and nothing else
+    rng = np.random.default_rng(0)
+    noise = np.rint(PEDESTAL + rng.normal(0.0, 3.0, (300, 64, 200)))
+    in_noise = project_image_events(noise[:20])
+    assert in_noise.n_events >= 3
+    assert in_noise.event_widths.max() <= 2
+    assert in_noise.column_charges_adu.max() < 30.0
+    assert "no usable" in _raises(ValueError, project_image_events, noise)
+
+
+def test_a_value_that_is_not_finite_costs_only_its_own_frame() -> None:
+    """A pixel's dark level is measured from the frames in which it is finite."""
+
+    # four pixels that stay joined, through (11, 21), when (12, 21) is lost
+    planted = {10: [(12, 20, 900.0), (12, 21, 600.0), (12, 22, 500.0),
+                    (11, 21, 700.0)],
+               33: [(5, 30, 400.0)]}
+    clean = _dark_image_stack(planted=planted, saturated={})
+    expected = project_image_events(clean)
+    assert expected.event_widths.tolist() == [3, 1]
+    assert np.all(np.abs(expected.column_charges_adu
+                         - [900.0, 1300.0, 500.0, 400.0]) <= 8.0)
+    for value in (np.nan, np.inf, -np.inf):
+        # under the event, in a frame other than the event's
+        stack = clean.copy()
+        stack[30, 12, 21] = value
+        events = project_image_events(stack)
+        assert events.event_widths.tolist() == [3, 1], value
+        assert np.all(np.abs(events.column_charges_adu
+                             - expected.column_charges_adu) <= 1.0), value
+        # a whole frame lost
+        stack = clean.copy()
+        stack[30] = value
+        events = project_image_events(stack)
+        assert events.event_widths.tolist() == [3, 1], value
+    # in the event's own frame the event spans it and is dropped, as before
+    stack = clean.copy()
+    stack[10, 12, 21] = np.nan
+    assert project_image_events(stack).event_widths.tolist() == [1]
+    # frames that were never written do not hide the events of the others
+    stack = clean.copy()
+    stack[35:] = np.nan
+    assert project_image_events(stack).event_widths.tolist() == [3, 1]
+    # a pixel with no finite value has no dark level: an event across it is
+    # dropped in every frame, and an event elsewhere is kept
+    stack = clean.copy()
+    stack[:, 12, 21] = np.nan
+    assert project_image_events(stack).event_widths.tolist() == [1]
+    master, sigma = cal._image_event_scale(
+        stack, pilot_frames=300, minimum_sigma_adu=0.5)
+    assert np.isnan(master[12, 21]) and np.isnan(sigma[12, 21])
+    assert np.count_nonzero(~np.isfinite(master)) == 1
+    # the same when only the frames that give the dark level lack the pixel:
+    # the event's own frame holds a value there, but nothing to compare it to
+    longer = _dark_image_stack(
+        frames=80, planted={10: planted[10], 34: planted[33]}, saturated={})
+    pilot = np.linspace(0, 79, 41).astype(int)
+    assert 10 not in pilot and 34 not in pilot
+    assert project_image_events(
+        longer, pilot_frames=41).event_widths.tolist() == [3, 1]
+    longer[pilot, 12, 21] = np.nan
+    assert project_image_events(
+        longer, pilot_frames=41).event_widths.tolist() == [1]
+    # on finite frames the dark level and scale are what they were
+    master, sigma = cal._image_event_scale(
+        clean, pilot_frames=300, minimum_sigma_adu=0.5)
+    pilot = clean.astype(np.float32)
+    centre = np.median(pilot, axis=0)
+    assert np.array_equal(master, centre)
+    assert np.array_equal(sigma, np.maximum(
+        1.4826 * np.median(np.abs(pilot - centre[None]), axis=0), 0.5))
 
 
 def test_each_planted_event_is_measured_once_and_summed_down_the_rows() -> None:
@@ -290,11 +417,11 @@ class _OnDisk:
 
     def __init__(self, data: np.ndarray) -> None:
         self._data, self.shape, self.dtype = data, data.shape, data.dtype
-        self.largest_request = 0
+        self.most_values_at_once = 0
 
     def __getitem__(self, key):
         out = self._data[key]
-        self.largest_request = max(self.largest_request, out.shape[0])
+        self.most_values_at_once = max(self.most_values_at_once, out.size)
         return out
 
     def __array__(self, *args, **kwargs):
@@ -305,12 +432,17 @@ def test_a_stack_kept_on_disk_is_read_in_pieces() -> None:
     planted = {index: [(5 + index % 10, 4 + index % 30, 300.0 + index)]
                for index in range(0, 130, 9)}
     stack = _dark_image_stack(frames=130, planted=planted, saturated={})
-    lazy = _OnDisk(stack.astype(np.int32))
-    events = project_image_events(lazy, pilot_frames=31)
-    direct = project_image_events(stack, pilot_frames=31)
-    assert events.n_events == len(planted)
-    assert np.array_equal(events.column_charges_adu, direct.column_charges_adu)
-    assert 0 < lazy.largest_request <= 50
+    # the default pilot takes every one of the 130 frames, so the dark level
+    # too must be read a few rows at a time
+    for pilot in (300, 31):
+        lazy = _OnDisk(stack.astype(np.int32))
+        events = project_image_events(lazy, pilot_frames=pilot)
+        direct = project_image_events(stack, pilot_frames=pilot)
+        assert events.n_events == len(planted)
+        assert np.array_equal(events.column_charges_adu, direct.column_charges_adu)
+        # no request larger than one batch of 50 frames
+        assert 0 < lazy.most_values_at_once <= 50 * ROWS * COLUMNS, pilot
+        assert lazy.most_values_at_once < stack.size // 2
 
 
 def test_projection_arguments_are_validated() -> None:
@@ -411,6 +543,13 @@ def test_event_rate_reads_exposure_in_milliseconds_and_keeps_its_floor() -> None
     for bad in [(-0.1, 0.0, 0.0), (0.0, -0.1, 0.0), (0.0, 0.0, -1.0),
                 (np.nan, 0.0, 0.0), (0.0, np.inf, 0.0)]:
         _raises(ValueError, EventRate, *bad)
+    # the detector width is a whole number of columns, or not stated
+    assert rate.detector_columns is None
+    assert EventRate(0.01, 0.03, 0.002, 2000).detector_columns == 2000
+    assert EventRate(0.01, 0.03, 0.002,
+                     detector_columns=np.int64(64)).detector_columns == 64
+    for bad in (0, -5, 64.0, True, "2000"):
+        _raises(ValueError, EventRate, 0.01, 0.03, 0.002, bad)
 
 
 SPECTRUM_COLUMNS = 240
@@ -440,8 +579,14 @@ def test_fit_event_rate_counts_the_events_of_each_dark_stack() -> None:
     expected = _counts_to_rate(
         list(planted), list(planted.values()),
         [stacks[exposure].shape[0] for exposure in planted])
-    assert rate == expected
+    assert rate.intercept_events_per_frame == expected.intercept_events_per_frame
+    assert (rate.slope_events_per_frame_per_second
+            == expected.slope_events_per_frame_per_second)
+    assert rate.floor_events_per_frame == expected.floor_events_per_frame
     assert rate.slope_events_per_frame_per_second > 0.05
+    # the line remembers the detector width it was counted on
+    assert rate.detector_columns == SPECTRUM_COLUMNS
+    assert expected.detector_columns is None
     # the same counts that the dark calibration itself makes
     for exposure, count in planted.items():
         temporal = cal.estimate_temporal_statistics(stacks[exposure])
@@ -449,12 +594,118 @@ def test_fit_event_rate_counts_the_events_of_each_dark_stack() -> None:
             stacks[exposure], temporal, saturation_adu=SATURATION,
             seed_sigma=8.0, growth_sigma=3.0)
         assert widths.size == count, exposure
-    _raises(TypeError, fit_event_rate, [stacks[100.0]])
-    _raises(ValueError, fit_event_rate, {})
-    _raises(ValueError, fit_event_rate, {0.0: stacks[100.0]})
-    _raises(ValueError, fit_event_rate, {100.0: stacks[100.0][0]})
-    _raises(ValueError, fit_event_rate, {100.0: stacks[100.0], 100: stacks[500.0],
-                                         "100": stacks[500.0]})
+    # whole numbers, fractions and NumPy numbers are exposures alike
+    same = fit_event_rate({np.float64(5000.0): stacks[5000.0],
+                           100: stacks[100.0],
+                           Fraction(1000): stacks[1000.0],
+                           np.int64(500): stacks[500.0]})
+    assert same == rate
+
+
+def test_fit_event_rate_refuses_what_cannot_give_a_line() -> None:
+    first, second = _dark_spectrum_stack(4, seed=1), _dark_spectrum_stack(9, seed=2)
+    _raises(TypeError, fit_event_rate, [first, second])
+    _raises(TypeError, fit_event_rate, [(100.0, first), (1000.0, second)])
+    # one exposure cannot give a slope: the calibration measures that rate itself
+    for mapping in ({}, {1000.0: first}):
+        assert "two or more" in _raises(ValueError, fit_event_rate, mapping)
+    # an exposure is a number, in milliseconds
+    for key in (True, np.True_, "200", "200ms", b"200", None, (200,)):
+        message = _raises(TypeError, fit_event_rate, {key: first, 1000.0: second})
+        assert "in milliseconds" in message, key
+    for key in (0.0, -100.0, np.nan, np.inf):
+        _raises(ValueError, fit_event_rate, {key: first, 1000.0: second})
+    _raises(ValueError, fit_event_rate, {100.0: first[0], 1000.0: second})
+    # a wider frame catches more events, so the widths must agree
+    message = _raises(ValueError, fit_event_rate,
+                      {100.0: first, 1000.0: second[:, :100]})
+    assert "same number of detector columns" in message
+
+    class Repeated(dict):
+        """A mapping that hands the same exposure over twice."""
+
+        def __len__(self) -> int:
+            return 2
+
+        def items(self):
+            return [(100.0, first), (100, second)]
+
+    assert "only once" in _raises(ValueError, fit_event_rate, Repeated())
+
+
+def test_fit_event_rate_counts_with_the_settings_it_is_given() -> None:
+    """Each setting changes the count on a stack built to depend on it."""
+
+    def counts(stack: np.ndarray, **settings) -> int:
+        """Events counted in ``stack``, read back from the fitted line."""
+
+        # paired with a stack that holds no event, the count is all that moves
+        rate = fit_event_rate({1000.0: stack, 2000.0: quiet}, **settings)
+        frames = [stack.shape[0], quiet.shape[0]]
+        for n_events in range(20):
+            line = _counts_to_rate([1000.0, 2000.0], [n_events, 0], frames)
+            if (line.intercept_events_per_frame == rate.intercept_events_per_frame
+                    and line.slope_events_per_frame_per_second
+                    == rate.slope_events_per_frame_per_second):
+                return n_events
+        raise AssertionError("no count gives this line")
+
+    rng = np.random.default_rng(5)
+    quiet = PEDESTAL_1D + rng.normal(0.0, 5.0, (90, SPECTRUM_COLUMNS))
+    base = PEDESTAL_1D + rng.normal(0.0, 5.0, (90, SPECTRUM_COLUMNS))
+
+    # three events of 20 noise sd and two of 300
+    mixed = base.copy()
+    for index, column in enumerate((20, 60, 100)):
+        mixed[3 + 5 * index, column] += 100.0
+    for index, column in enumerate((140, 180)):
+        mixed[40 + 5 * index, column] += 1500.0
+    assert counts(mixed) == 5
+    assert counts(mixed, seed_sigma=60.0) == 2
+
+    # two peaks joined by a column of 5 noise sd
+    bridged = base.copy()
+    bridged[10, 100] += 400.0
+    bridged[10, 101] += 25.0
+    bridged[10, 102] += 400.0
+    assert counts(bridged) == 1
+    assert counts(bridged, growth_sigma=7.0) == 2
+
+    # an event whose peak is above a lower saturation level is not counted
+    bright = base.copy()
+    bright[10, 100] += 4000.0
+    bright[20, 30] += 300.0
+    assert counts(bright) == 2
+    assert counts(bright, saturation_adu=3000.0) == 1
+
+    # where the dark frames never vary, the floor on the noise decides
+    flat = np.full((60, SPECTRUM_COLUMNS), PEDESTAL_1D)
+    flat[10, 100] += 5.0
+    quiet_flat = np.full((60, SPECTRUM_COLUMNS), PEDESTAL_1D)
+    rate = fit_event_rate({1000.0: flat, 2000.0: quiet_flat})
+    assert rate.intercept_events_per_frame > 0.0
+    rate = fit_event_rate({1000.0: flat, 2000.0: quiet_flat},
+                          minimum_sigma_adu=1.0)
+    assert rate.intercept_events_per_frame == 0.0
+    assert rate.slope_events_per_frame_per_second == 0.0
+
+    # the number of passes over the dark level is handed on as given
+    seen: list[int] = []
+    measure = cal.estimate_temporal_statistics
+
+    def recording(*args, **keywords):
+        seen.append(keywords["iterations"])
+        return measure(*args, **keywords)
+
+    cal.estimate_temporal_statistics = recording
+    try:
+        fit_event_rate({1000.0: mixed, 2000.0: quiet}, temporal_iterations=4)
+        fit_event_rate({1000.0: mixed, 2000.0: quiet})
+    finally:
+        cal.estimate_temporal_statistics = measure
+    assert seen == [4, 4, 2, 2]
+    _raises(ValueError, fit_event_rate, {1000.0: mixed, 2000.0: quiet},
+            seed_sigma=3.0)
 
 
 # --- the calibration built from them ---------------------------------------
@@ -554,6 +805,89 @@ def test_without_particle_events_the_old_route_is_unchanged_and_warns() -> None:
             particle_events=_image_mode_events(), event_rate=0.05)
 
 
+def test_an_event_rate_alone_sets_how_often_the_stacks_own_charges_occur() -> None:
+    dark = _dark_spectrum_stack(12)
+    rate = EventRate(0.0, 0.5, 0.0001)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        built = calibrate_spectrum_dark(
+            dark, exposure_ms=1000.0, event_rate=rate).particle_calibration
+        measured = calibrate_spectrum_dark(
+            dark, exposure_ms=1000.0).particle_calibration
+    # the charges are the stack's own either way, so both calls warn
+    assert len(caught) == 2
+    assert all("12 events" in str(item.message) for item in caught)
+    assert np.array_equal(built.charge_samples_adu, measured.charge_samples_adu)
+    assert np.array_equal(built.width_log_pmf, measured.width_log_pmf)
+    assert np.isclose(built.column_incidence / measured.column_incidence,
+                      0.5 / (12 / 90), rtol=1e-12)
+
+
+def test_an_event_rate_holds_only_for_the_detector_width_it_was_fitted_on() -> None:
+    events = _image_mode_events()
+    dark = _dark_spectrum_stack(12)
+    narrow = dark[:, :100]
+    rate = fit_event_rate({1000.0: dark, 2000.0: _dark_spectrum_stack(20, seed=3)})
+    assert rate.detector_columns == SPECTRUM_COLUMNS
+    built = calibrate_spectrum_dark(
+        dark, exposure_ms=1000.0, particle_events=events, event_rate=rate)
+    message = _raises(ValueError, calibrate_spectrum_dark, narrow,
+                      exposure_ms=1000.0, particle_events=events, event_rate=rate)
+    assert "event_rate" in message and "240" in message and "100" in message
+    # on the stack's own charges too, and through the calibrator
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        _raises(ValueError, calibrate_spectrum_dark, narrow,
+                exposure_ms=1000.0, event_rate=rate)
+    _raises(ValueError, SpectrumCalibrator.fit, narrow,
+            _reference_stack()[:, :100], exposure_ms=1000.0,
+            particle_events=events, event_rate=rate)
+    # a line written out by hand states no width and is used as it stands
+    by_hand = EventRate(rate.intercept_events_per_frame,
+                        rate.slope_events_per_frame_per_second,
+                        rate.floor_events_per_frame)
+    same = calibrate_spectrum_dark(
+        dark, exposure_ms=1000.0, particle_events=events, event_rate=by_hand)
+    assert _same_calibration(same.particle_calibration, built.particle_calibration)
+    on_narrow = calibrate_spectrum_dark(
+        narrow, exposure_ms=1000.0, particle_events=events, event_rate=by_hand)
+    assert np.isclose(on_narrow.particle_calibration.column_incidence
+                      / built.particle_calibration.column_incidence,
+                      SPECTRUM_COLUMNS / 100, rtol=1e-12)
+
+
+def test_particle_events_wider_than_the_spectrum_are_refused_by_name() -> None:
+    dark = _dark_spectrum_stack(12)
+    wide = ProjectedEvents(np.full(SPECTRUM_COLUMNS + 3, 50.0),
+                           [SPECTRUM_COLUMNS + 1, 2])
+    message = _raises(ValueError, calibrate_spectrum_dark, dark,
+                      exposure_ms=1000.0, particle_events=wide)
+    assert "particle_events" in message and "1 of 2" in message
+    assert str(SPECTRUM_COLUMNS) in message
+    message = _raises(ValueError, SpectrumCalibrator.fit, dark, _reference_stack(),
+                      exposure_ms=1000.0, particle_events=wide)
+    assert "particle_events" in message
+    # an event as wide as the detector is still an event of that detector
+    fits = ProjectedEvents(np.full(SPECTRUM_COLUMNS + 2, 50.0),
+                           [SPECTRUM_COLUMNS, 2])
+    built = calibrate_spectrum_dark(dark, exposure_ms=1000.0, particle_events=fits)
+    assert built.particle_calibration.n_source_events == 2
+
+
+def test_the_short_list_warning_names_the_line_that_called_the_package() -> None:
+    dark, reference = _dark_spectrum_stack(12), _reference_stack()
+    for call in (
+        lambda: calibrate_spectrum_dark(dark, exposure_ms=1000.0),
+        lambda: SpectrumCalibrator.fit(dark, reference, exposure_ms=1000.0),
+    ):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            call()
+        assert len(caught) == 1 and "image-mode" in str(caught[0].message)
+        assert issubclass(caught[0].category, UserWarning)
+        assert Path(caught[0].filename).name == Path(__file__).name
+
+
 def _reference_stack(frames: int = 60, seed: int = 9) -> np.ndarray:
     rng = np.random.default_rng(seed)
     columns = np.arange(SPECTRUM_COLUMNS, dtype=float)
@@ -614,6 +948,28 @@ def test_a_large_event_needs_the_image_mode_charges() -> None:
     assert np.all(np.isfinite(info.variance_adu2[hit:hit + 2]))
     assert np.all(np.abs(left_matched)
                   <= 3.0 * np.sqrt(info.variance_adu2[hit:hit + 2]))
+
+
+def test_the_bundled_events_mark_the_half_the_paper_built_its_charges_from() -> None:
+    path = (Path(__file__).resolve().parents[1] / "data" / "spectrum"
+            / "projected_particle_events.npz")
+    with np.load(path, allow_pickle=False) as saved:
+        assert sorted(saved.files) == [
+            "column_charges_adu", "event_widths", "library_event"]
+        charges, widths = saved["column_charges_adu"], saved["event_widths"]
+        keep = saved["library_event"]
+    events = ProjectedEvents(charges, widths)
+    assert (events.n_events, charges.size) == (2465, 8505)
+    assert keep.dtype == bool and keep.shape == widths.shape
+    # as the data README builds it
+    library = ProjectedEvents(charges[np.repeat(keep, widths)], widths[keep])
+    assert (library.n_events, library.column_charges_adu.size) == (1251, 4276)
+    assert library.column_charges_adu.max() < charges.max()
+    # and the line it quotes is a rate for the full detector width
+    line = EventRate(0.0, 0.02680696758692799, 0.00010473397570171764,
+                     detector_columns=2000)
+    assert np.isclose(line.events_per_frame(1000.0), 0.0268, atol=5e-5)
+    assert line.events_per_frame(1.0) == 0.00010473397570171764
 
 
 def main() -> int:
