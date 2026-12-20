@@ -16,6 +16,9 @@ an event and checks that the image-mode charges are what correct it.
 """
 from __future__ import annotations
 
+import inspect
+import re
+import subprocess
 import sys
 import traceback
 import warnings
@@ -47,6 +50,8 @@ PEDESTAL = 600.0
 # earns is checked in its own test and silenced everywhere else.
 SHORT_STACK = "the noise scale of an image-mode dark stack"
 warnings.filterwarnings("ignore", message=SHORT_STACK)
+# no arithmetic in the package may leak a numerical warning
+warnings.simplefilter("error", RuntimeWarning)
 
 # above the growth threshold of a pixel but below its seed threshold
 FAINT = 8.0
@@ -202,9 +207,10 @@ def test_detector_rows_beyond_the_last_full_block_are_measured_too() -> None:
     }
     stack = _dark_image_stack(rows=rows, pedestal=3000.0, planted=planted,
                               saturated={})
-    master, sigma = cal._image_event_scale(
+    master, sigma, values = cal._image_event_scale(
         stack, pilot_frames=300, minimum_sigma_adu=0.5)
     assert master.shape == sigma.shape == (rows, COLUMNS)
+    assert values == FRAMES
     # a row that was never filled would not hold the dark level
     assert np.all(np.abs(master - 3000.0) <= 2.0)
     assert np.all((sigma >= 0.5) & (sigma < 5.0))
@@ -221,21 +227,63 @@ def test_a_short_stack_warns_that_noise_passes_as_events() -> None:
             project_image_events(*stacks, **keywords)
         return [item for item in caught if SHORT_STACK in str(item.message)]
 
+    def said(*stacks, **keywords) -> str:
+        found = warned(*stacks, **keywords)
+        assert len(found) == 1, len(found)
+        return str(found[0].message)
+
     short = _dark_image_stack()                      # 40 frames
     full = _dark_image_stack(frames=300)
-    found = warned(short)
-    assert len(found) == 1 and issubclass(found[0].category, UserWarning)
-    assert "rests on 40 frames" in str(found[0].message)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        line = inspect.currentframe().f_lineno + 1
+        project_image_events(short)
+    assert len(caught) == 1 and issubclass(caught[0].category, UserWarning)
+    assert str(caught[0].message).startswith(SHORT_STACK + " rests on 40 frames")
     # the warning names the line that called the package, not the package
-    assert Path(found[0].filename).name == Path(__file__).name
+    assert Path(caught[0].filename).name == Path(__file__).name
+    assert caught[0].lineno == line
     assert not warned(full)
     assert not warned(_dark_image_stack(frames=320))
     # a thin pilot is as short as a short stack
-    assert "rests on 11 frames" in str(warned(full, pilot_frames=11)[0].message)
-    assert "rests on 299 frames" in str(warned(full, pilot_frames=299)[0].message)
-    # one warning for the shortest of the stacks
-    found = warned(full, short, _dark_image_stack(seed=3, frames=31))
-    assert len(found) == 1 and "rests on 31 frames" in str(found[0].message)
+    assert "rests on 11 frames" in said(full, pilot_frames=11)
+    assert "rests on 299 frames" in said(full, pilot_frames=299)
+    # one warning for the shortest of the stacks, wherever it stands
+    shortest = _dark_image_stack(seed=3, frames=31)
+    for stacks in ((full, short, shortest), (shortest, short, full),
+                   (short, shortest, full)):
+        assert "rests on 31 frames" in said(*stacks)
+
+    # what to do about it depends on what left so few frames
+    more_frames, more_pilot = "dark frames per stack", "pilot_frames"
+    message = said(short)
+    assert more_frames in message and more_pilot not in message
+    message = said(full, pilot_frames=299)
+    assert more_pilot in message and more_frames not in message
+    message = said(short, pilot_frames=11)
+    assert more_frames in message and more_pilot in message
+    assert "not finite" not in message
+    # whichever of the stacks is the short one
+    assert more_frames in said(short, full) and more_frames in said(full, short)
+    # frames that were never written leave fewer frames than the stack holds
+    partly = _dark_image_stack(frames=400)
+    partly[40:] = np.nan
+    written = int(np.count_nonzero(np.linspace(0, 399, 300).astype(int) < 40))
+    assert 20 <= written <= 40
+    message = said(partly)
+    assert f"rests on {written} frames" in message and "not finite" in message
+    assert more_frames not in message and more_pilot not in message
+    assert project_image_events(partly).event_widths.tolist() == [
+        width for width, _ in EXPECTED]
+    # one pixel that is finite in three of its frames counts for the stack
+    thin = full.copy()
+    thin[3:, 2, 3] = np.nan
+    message = said(thin)
+    assert "rests on 3 frames" in message and "not finite" in message
+    # a pixel with no finite value has no scale at all, so it is not counted
+    dead = full.copy()
+    dead[:, 2, 3] = np.nan
+    assert not warned(dead)
 
     # what the warning is about: frames that hold read noise and nothing else
     rng = np.random.default_rng(0)
@@ -245,6 +293,21 @@ def test_a_short_stack_warns_that_noise_passes_as_events() -> None:
     assert in_noise.event_widths.max() <= 2
     assert in_noise.column_charges_adu.max() < 30.0
     assert "no usable" in _raises(ValueError, project_image_events, noise)
+
+
+def _scale_by_pixel(stack: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Median and median absolute deviation of each pixel's finite values."""
+
+    data = stack.astype(np.float32)
+    centre = np.full(data.shape[1:], np.nan, dtype=np.float32)
+    spread = np.full(data.shape[1:], np.nan, dtype=np.float32)
+    for row, column in np.ndindex(*data.shape[1:]):
+        finite = data[:, row, column]
+        finite = finite[np.isfinite(finite)]
+        if finite.size:
+            centre[row, column] = np.median(finite)
+            spread[row, column] = np.median(np.abs(finite - centre[row, column]))
+    return centre, spread
 
 
 def test_a_value_that_is_not_finite_costs_only_its_own_frame() -> None:
@@ -285,10 +348,11 @@ def test_a_value_that_is_not_finite_costs_only_its_own_frame() -> None:
     stack = clean.copy()
     stack[:, 12, 21] = np.nan
     assert project_image_events(stack).event_widths.tolist() == [1]
-    master, sigma = cal._image_event_scale(
+    master, sigma, values = cal._image_event_scale(
         stack, pilot_frames=300, minimum_sigma_adu=0.5)
     assert np.isnan(master[12, 21]) and np.isnan(sigma[12, 21])
     assert np.count_nonzero(~np.isfinite(master)) == 1
+    assert values == FRAMES
     # the same when only the frames that give the dark level lack the pixel:
     # the event's own frame holds a value there, but nothing to compare it to
     longer = _dark_image_stack(
@@ -301,19 +365,36 @@ def test_a_value_that_is_not_finite_costs_only_its_own_frame() -> None:
     assert project_image_events(
         longer, pilot_frames=41).event_widths.tolist() == [1]
     # on finite frames the dark level and scale are what they were
-    master, sigma = cal._image_event_scale(
+    master, sigma, values = cal._image_event_scale(
         clean, pilot_frames=300, minimum_sigma_adu=0.5)
     pilot = clean.astype(np.float32)
     centre = np.median(pilot, axis=0)
     assert np.array_equal(master, centre)
     assert np.array_equal(sigma, np.maximum(
         1.4826 * np.median(np.abs(pilot - centre[None]), axis=0), 0.5))
+    assert values == FRAMES
+    # a pixel that is not finite in half of its frames is measured from the
+    # other half, to the last bit, and no other pixel moves
+    half = clean.copy()
+    half[::2, 7, 7] = np.inf
+    half[1::4, 9, 30] = -np.inf
+    half[:, 12, 21] = np.nan
+    master, sigma, values = cal._image_event_scale(
+        half, pilot_frames=300, minimum_sigma_adu=0.5)
+    centre, spread = _scale_by_pixel(half)
+    assert np.isfinite(centre[7, 7]) and abs(centre[7, 7] - PEDESTAL) <= 2.0
+    assert np.array_equal(master, centre, equal_nan=True)
+    assert np.array_equal(
+        sigma, np.maximum(1.4826 * spread, 0.5), equal_nan=True)
+    assert np.count_nonzero(np.isnan(master)) == 1
+    assert values == FRAMES // 2
+    assert project_image_events(half).event_widths.tolist() == [1]
 
 
 def test_each_planted_event_is_measured_once_and_summed_down_the_rows() -> None:
     stack = _dark_image_stack()
     # the faint pixels sit between the two thresholds, or the fixture is inert
-    master, sigma = cal._image_event_scale(
+    master, sigma, values = cal._image_event_scale(
         stack, pilot_frames=300, minimum_sigma_adu=0.5)
     for row, column in [(18, 34), (3, 12)]:
         excess = (stack[25, row, column] - master[row, column]) / sigma[row, column]
@@ -620,6 +701,10 @@ def test_fit_event_rate_refuses_what_cannot_give_a_line() -> None:
     message = _raises(ValueError, fit_event_rate,
                       {100.0: first, 1000.0: second[:, :100]})
     assert "same number of detector columns" in message
+    third = _dark_spectrum_stack(6, seed=5)
+    message = _raises(ValueError, fit_event_rate,
+                      {100.0: first, 1000.0: second, 2000.0: third[:, :100]})
+    assert "same number of detector columns" in message
 
     class Repeated(dict):
         """A mapping that hands the same exposure over twice."""
@@ -842,6 +927,23 @@ def test_an_event_rate_holds_only_for_the_detector_width_it_was_fitted_on() -> N
     _raises(ValueError, SpectrumCalibrator.fit, narrow,
             _reference_stack()[:, :100], exposure_ms=1000.0,
             particle_events=events, event_rate=rate)
+    # a line fitted on a narrower detector is refused on a wider stack as well
+    narrow_rate = fit_event_rate(
+        {1000.0: narrow, 2000.0: _dark_spectrum_stack(20, seed=3)[:, :100]})
+    assert narrow_rate.detector_columns == 100
+    message = _raises(ValueError, calibrate_spectrum_dark, dark,
+                      exposure_ms=1000.0, particle_events=events,
+                      event_rate=narrow_rate)
+    assert "event_rate" in message and "240" in message and "100" in message
+    # a line of the stack's width is used with the stack's own charges too
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        own = calibrate_spectrum_dark(
+            dark, exposure_ms=1000.0, event_rate=rate).particle_calibration
+        measured = calibrate_spectrum_dark(
+            dark, exposure_ms=1000.0).particle_calibration
+    assert np.isclose(own.column_incidence / measured.column_incidence,
+                      rate.events_per_frame(1000.0) / (12 / 90), rtol=1e-12)
     # a line written out by hand states no width and is used as it stands
     by_hand = EventRate(rate.intercept_events_per_frame,
                         rate.slope_events_per_frame_per_second,
@@ -862,7 +964,7 @@ def test_particle_events_wider_than_the_spectrum_are_refused_by_name() -> None:
                            [SPECTRUM_COLUMNS + 1, 2])
     message = _raises(ValueError, calibrate_spectrum_dark, dark,
                       exposure_ms=1000.0, particle_events=wide)
-    assert "particle_events" in message and "1 of 2" in message
+    assert "particle_events" in message and "(1 of 2)" in message
     assert str(SPECTRUM_COLUMNS) in message
     message = _raises(ValueError, SpectrumCalibrator.fit, dark, _reference_stack(),
                       exposure_ms=1000.0, particle_events=wide)
@@ -876,16 +978,44 @@ def test_particle_events_wider_than_the_spectrum_are_refused_by_name() -> None:
 
 def test_the_short_list_warning_names_the_line_that_called_the_package() -> None:
     dark, reference = _dark_spectrum_stack(12), _reference_stack()
-    for call in (
-        lambda: calibrate_spectrum_dark(dark, exposure_ms=1000.0),
-        lambda: SpectrumCalibrator.fit(dark, reference, exposure_ms=1000.0),
-    ):
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            call()
-        assert len(caught) == 1 and "image-mode" in str(caught[0].message)
-        assert issubclass(caught[0].category, UserWarning)
-        assert Path(caught[0].filename).name == Path(__file__).name
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        first = inspect.currentframe().f_lineno + 1
+        calibrate_spectrum_dark(dark, exposure_ms=1000.0)
+        second = inspect.currentframe().f_lineno + 1
+        SpectrumCalibrator.fit(dark, reference, exposure_ms=1000.0)
+    assert len(caught) == 2
+    for item, line in zip(caught, (first, second)):
+        assert "image-mode" in str(item.message)
+        assert issubclass(item.category, UserWarning)
+        assert Path(item.filename).name == Path(__file__).name
+        assert item.lineno == line
+
+
+def test_a_script_run_from_the_package_folder_is_still_named() -> None:
+    """With every caller in the package folder, no line lies outside it."""
+
+    package = Path(cal.__file__).resolve().parent
+    script = "\n".join([
+        "import sys, warnings",
+        f"sys.path.insert(0, {str(package.parent)!r})",
+        "import numpy as np",
+        "from racer_raman import project_image_events",
+        "stack = np.full((40, 12, 12), 600.0)",
+        "stack[::2] += 1.0",
+        "stack[5, 6, 6] += 500.0",
+        "with warnings.catch_warnings(record=True) as caught:",
+        "    warnings.simplefilter('always')",
+        "    project_image_events(stack)",
+        "print(len(caught), caught[0].filename, caught[0].lineno)",
+    ])
+    done = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", script],
+        cwd=package, capture_output=True, text=True, timeout=600,
+    )
+    assert done.returncode == 0, done.stderr[-300:]
+    # the line of the script that made the call, not a place past the stack
+    assert done.stdout.split() == ["1", "<string>", "10"], done.stdout
 
 
 def _reference_stack(frames: int = 60, seed: int = 9) -> np.ndarray:
@@ -965,11 +1095,23 @@ def test_the_bundled_events_mark_the_half_the_paper_built_its_charges_from() -> 
     library = ProjectedEvents(charges[np.repeat(keep, widths)], widths[keep])
     assert (library.n_events, library.column_charges_adu.size) == (1251, 4276)
     assert library.column_charges_adu.max() < charges.max()
-    # and the line it quotes is a rate for the full detector width
-    line = EventRate(0.0, 0.02680696758692799, 0.00010473397570171764,
-                     detector_columns=2000)
+    # the line the data README quotes is the fit to the counts of the
+    # calibration frames, for the full detector width
+    readme = (path.parents[1] / "README.md").read_text(encoding="utf-8")
+    quoted = re.search(r"EventRate\(([^)]*)\)", readme).group(1)
+    intercept, slope, floor, columns = (part.strip() for part in quoted.split(","))
+    line = EventRate(float(intercept), float(slope), float(floor),
+                     detector_columns=int(columns.split("=")[1]))
+    frames = [808, 774, 810, 792, 785, 804]
+    fitted = _counts_to_rate([100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0],
+                             [0, 6, 5, 22, 45, 107], frames)
+    assert line.detector_columns == 2000
+    assert line.intercept_events_per_frame == fitted.intercept_events_per_frame == 0.0
+    assert np.isclose(line.slope_events_per_frame_per_second,
+                      fitted.slope_events_per_frame_per_second, rtol=1e-12)
+    assert line.floor_events_per_frame == fitted.floor_events_per_frame
+    assert f"{sum(frames):,} " in readme
     assert np.isclose(line.events_per_frame(1000.0), 0.0268, atol=5e-5)
-    assert line.events_per_frame(1.0) == 0.00010473397570171764
 
 
 def main() -> int:

@@ -56,6 +56,9 @@ library = ProjectedEvents(
 Those results took the event rate from a line fitted to row-summed dark stacks
 at six exposures, 100 ms to 5 s:
 `EventRate(0.0, 0.02680696758692799, 0.00010473397570171764, detector_columns=2000)`.
+The line was fitted on the 4,773 calibration frames of those stacks, the rest
+being held out for testing; `fit_event_rate` on all 6,000 frames gives a slope
+of 0.0278.
 Only the 1 s stack is included here, so the example measures the rate in that
 stack instead: 0.028 events per frame, against 0.0268 from the line.
 

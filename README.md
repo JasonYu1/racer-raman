@@ -57,9 +57,9 @@ calibrator = SpectrumCalibrator.fit(
 ```
 
 - `project_image_events` finds each event in the image frames and sums its charge down the detector rows, as full vertical binning does. The frames must cover the rows and columns that the row-summed readout reads, at the same gain; their exposure does not matter. A stack may be a NumPy array, or a Zarr or HDF5 dataset, which is read a few frames at a time.
-- Give each image stack at least 300 frames. Each pixel's noise is measured from its own frames, and with fewer of them read noise is reported as small particle events; the function warns when that can happen.
+- Give each image stack at least 300 frames. Each pixel's noise is measured from its own frames, and with fewer of them read noise is reported as small particle events; the function warns when that can happen. Values that are not finite, as in frames that were never written, count as missing frames.
 - `fit_event_rate` needs dark stacks at two or more exposures, all of the same detector columns. It is optional: without it, the rate is the one measured in the dark stack given to `fit`. That rate is uneven from one exposure to the next, and a short exposure may hold no event at all.
-- Events are pooled in the order the stacks are given. The calibration keeps 4,000 of the charges, drawn from that list, so the same stacks in another order give a slightly different draw.
+- Events are pooled in the order the stacks are given. The calibration keeps at most 4,000 of the charges, drawn at random from that list, so the same stacks in another order give a different draw from the same distribution.
 - `events` holds two arrays, `column_charges_adu` and `event_widths`. Save them to reuse the measurement, and rebuild it with `ProjectedEvents(column_charges_adu, event_widths)`.
 
 Without `particle_events`, `fit` builds the charge list from the events in the row-summed dark stack alone, and warns. That list is short, so a large event is only partly removed.

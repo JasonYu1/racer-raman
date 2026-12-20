@@ -293,6 +293,10 @@ def _warn_caller(message: str) -> None:
     ):
         frame = frame.f_back
         level += 1
+    if frame is None:
+        # Every caller sits in the package folder, as a script run from there
+        # does.  Name the outermost line rather than a level past the stack.
+        level -= 1
     warnings.warn(message, UserWarning, stacklevel=level)
 
 
@@ -1073,19 +1077,24 @@ def _image_event_scale(
     *,
     pilot_frames: int,
     minimum_sigma_adu: float,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, int]:
     """Per-pixel dark level and noise scale from evenly spaced pilot frames.
 
     The stack is read a few detector rows at a time, so a stack kept on disk
     is never loaded whole.  Single precision holds detector counts exactly.
     A value that is not finite is left out of its pixel's statistics; a pixel
     with no finite value has no dark level and comes back ``nan``.
+
+    The third value is the fewest pilot values any pixel with a dark level was
+    measured from: the number of pilot frames, or less where values are not
+    finite.
     """
 
     n_frames, n_rows, n_columns = frames_adu.shape
     take = np.linspace(0, n_frames - 1, min(pilot_frames, n_frames)).astype(int)
     master = np.empty((n_rows, n_columns), dtype=np.float32)
     sigma = np.empty((n_rows, n_columns), dtype=np.float32)
+    fewest = int(take.size)
     for start in range(0, n_rows, _PILOT_ROW_BLOCK):
         stop = min(start + _PILOT_ROW_BLOCK, n_rows)
         block = np.asarray(frames_adu[take, start:stop, :], dtype=np.float32)
@@ -1094,15 +1103,21 @@ def _image_event_scale(
             centre = np.median(block, axis=0)
             spread = np.median(np.abs(block - centre[None]), axis=0)
         else:
+            values = finite.sum(axis=0)
+            measured = values > 0
             block = np.where(finite, block, np.nan)
-            with warnings.catch_warnings():
-                # a pixel with no finite value at all
-                warnings.simplefilter("ignore", RuntimeWarning)
-                centre = np.nanmedian(block, axis=0)
-                spread = np.nanmedian(np.abs(block - centre[None]), axis=0)
+            # A pixel with no finite value is given zeros to take a median
+            # of, then marked, so that no all-nan slice reaches the median.
+            block[:, ~measured] = 0.0
+            centre = np.nanmedian(block, axis=0)
+            spread = np.nanmedian(np.abs(block - centre[None]), axis=0)
+            centre[~measured] = np.nan
+            spread[~measured] = np.nan
+            if measured.any():
+                fewest = min(fewest, int(values[measured].min()))
         master[start:stop] = centre
         sigma[start:stop] = np.maximum(_MAD_TO_SIGMA * spread, minimum_sigma_adu)
-    return master, sigma
+    return master, sigma, fewest
 
 
 def _projected_stack_events(
@@ -1113,7 +1128,7 @@ def _projected_stack_events(
     growth_sigma: float,
     minimum_sigma_adu: float,
     pilot_frames: int,
-) -> list[tuple[int, int, np.ndarray]]:
+) -> tuple[list[tuple[int, int, np.ndarray]], int]:
     """Frame index, first column and per-column charge of each usable event.
 
     An event is a connected group of pixels above ``growth_sigma`` that holds
@@ -1123,9 +1138,12 @@ def _projected_stack_events(
     the detector edge or if the rectangle it spans holds a saturated pixel:
     its charge is not fully measured.  A pixel that is not finite, or that
     has no dark level, counts as saturated.
+
+    Returned with the events is the fewest pilot values a pixel's noise scale
+    was measured from.
     """
 
-    master, sigma = _image_event_scale(
+    master, sigma, scale_values = _image_event_scale(
         frames_adu,
         pilot_frames=pilot_frames,
         minimum_sigma_adu=minimum_sigma_adu,
@@ -1175,7 +1193,7 @@ def _projected_stack_events(
                     dtype=np.float64,
                 )
                 events.append((start + offset, int(columns.start), charge))
-    return events
+    return events, scale_values
 
 
 def project_image_events(
@@ -1200,8 +1218,11 @@ def project_image_events(
     are pooled in the order the stacks are given.
 
     The noise scale of each pixel comes from up to ``pilot_frames`` frames of
-    its stack.  Give each stack at least 300 frames: with fewer, read noise
-    is reported as small particle events, and a warning says so.
+    its stack.  Give each stack at least 300 frames and leave ``pilot_frames``
+    at 300 or more: with fewer, read noise is reported as small particle
+    events, and a warning says so.  Values that are not finite count as
+    missing frames at their pixel, so a stack that was only partly written
+    draws the same warning.
     """
 
     if not dark_frames_adu:
@@ -1216,6 +1237,7 @@ def project_image_events(
     charges: list[np.ndarray] = []
     widths: list[int] = []
     fewest_scale_frames = _RELIABLE_PILOT_FRAMES
+    short_stack = thin_pixels = False
     for frames in dark_frames_adu:
         if not hasattr(frames, "shape") or not hasattr(frames, "dtype"):
             frames = np.asarray(frames)
@@ -1228,25 +1250,42 @@ def project_image_events(
             )
         if np.dtype(frames.dtype).kind not in "uif":
             raise ValueError("image-mode dark stacks must contain numeric values")
-        fewest_scale_frames = min(fewest_scale_frames, pilot, int(shape[0]))
-        for _, _, charge in _projected_stack_events(
+        events, scale_values = _projected_stack_events(
             frames,
             saturation_adu=saturation,
             seed_sigma=seed_threshold,
             growth_sigma=growth_threshold,
             minimum_sigma_adu=minimum_sigma,
             pilot_frames=pilot,
-        ):
+        )
+        fewest_scale_frames = min(fewest_scale_frames, scale_values)
+        short_stack = short_stack or int(shape[0]) < _RELIABLE_PILOT_FRAMES
+        thin_pixels = thin_pixels or scale_values < min(pilot, int(shape[0]))
+        for _, _, charge in events:
             charges.append(charge)
             widths.append(charge.size)
     if not widths:
         raise ValueError("image-mode dark stacks contain no usable particle events")
     if fewest_scale_frames < _RELIABLE_PILOT_FRAMES:
+        # what to do about it depends on what left so few frames
+        remedies = []
+        if short_stack:
+            remedies.append(
+                f"Use at least {_RELIABLE_PILOT_FRAMES} dark frames per stack"
+            )
+        if pilot < _RELIABLE_PILOT_FRAMES:
+            remedies.append(
+                f"Leave pilot_frames at {_RELIABLE_PILOT_FRAMES} or more"
+            )
+        if thin_pixels:
+            remedies.append(
+                "At some pixels the other frames hold values that are not finite"
+            )
         _warn_caller(
             f"the noise scale of an image-mode dark stack rests on "
             f"{fewest_scale_frames} frames; below {_RELIABLE_PILOT_FRAMES}, "
-            "read noise is reported as small particle events. Use at least "
-            f"{_RELIABLE_PILOT_FRAMES} dark frames per stack"
+            "read noise is reported as small particle events. "
+            + ". ".join(remedies)
         )
     return ProjectedEvents(
         column_charges_adu=np.concatenate(charges),
