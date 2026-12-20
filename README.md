@@ -38,6 +38,30 @@ from racer_raman import ImageCalibrator, SpectrumCalibrator
 
 Calibration and measurement data must use the same exposure, detector readout, binning, gain, and region of interest.
 
+## Particle events for RACER-1D
+
+A row-summed dark stack holds few particle events, too few to show how much charge an event can leave in a column. RACER-1D therefore takes its particle charges from image-mode dark frames, and its event rate from a line fitted across exposures:
+
+```python
+from racer_raman import SpectrumCalibrator, fit_event_rate, project_image_events
+
+# closed shutter, image readout: (frames, rows, columns) each, any exposure
+events = project_image_events(image_dark_frames_a, image_dark_frames_b)
+# closed shutter, row-summed readout, keyed by exposure in milliseconds
+rate = fit_event_rate({200: dark_200ms, 1000: dark_1s, 5000: dark_5s})
+
+calibrator = SpectrumCalibrator.fit(
+    dark_1s, reference_1s, exposure_ms=1000,
+    particle_events=events, event_rate=rate,
+)
+```
+
+- `project_image_events` finds each event in the image frames and sums its charge down the detector rows, as full vertical binning does. The frames must cover the rows that the row-summed readout sums, at the same gain; their exposure does not matter. A stack may be a NumPy array, or a Zarr or HDF5 dataset, which is read a few frames at a time.
+- `fit_event_rate` is optional. Without it, the rate is the one measured in the dark stack given to `fit`.
+- `events` holds two arrays, `column_charges_adu` and `event_widths`. Save them to reuse the measurement, and rebuild it with `ProjectedEvents(column_charges_adu, event_widths)`.
+
+Without `particle_events`, `fit` builds the charge list from the events in the row-summed dark stack alone, and warns. That list is short, so a large event is only partly removed.
+
 ## Uncertainty
 
 `correct(..., return_info=True)` also returns `info.variance_adu2`, one value per detector column in ADU squared.

@@ -27,6 +27,18 @@ Both stores contain raw `int32` ADU in `signal` with dimensions `(repeat,
 detector_x)` and preserve global detector columns 0–1999. `read_spectrum_zarr`
 constructs a DataFrame indexed by experiment, exposure time, and frame.
 
+## Projected particle events
+
+- `spectrum/projected_particle_events.npz` holds 2,465 particle events measured
+  by `project_image_events` in the eight full-detector image-mode
+  closed-shutter stacks of the deposited raw data
+  (https://doi.org/10.5281/zenodo.24208018): exposures from 100 ms to 20 s,
+  7,000 frames in all. Those stacks are too large to include here.
+
+`column_charges_adu` holds the 8,505 per-column charges in ADU and
+`event_widths` the number of detector columns each event crossed.
+`ProjectedEvents(column_charges_adu, event_widths)` rebuilds the measurement.
+
 ## Sanitization
 
 The image stores are exact detector crops, and the row-summed stores are exact

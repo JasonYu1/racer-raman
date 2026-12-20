@@ -1,13 +1,17 @@
 """Readout-aware cosmic-ray correction for spectroscopic measurements."""
 
 from .calibration import (
+    EventRate,
     ImageCalibration,
+    ProjectedEvents,
     SpectrumDarkCalibration,
     TemporalStatistics,
     calibrate_image,
     calibrate_spectrum_dark,
     calibrate_spectrum_reference,
     estimate_temporal_statistics,
+    fit_event_rate,
+    project_image_events,
 )
 from .image import (
     ImageConfig,
@@ -30,6 +34,7 @@ from .zarr_io import read_image_zarr, read_spectrum_zarr
 __all__ = [
     "BayesianSpectrumConfig",
     "CorrectionInfo",
+    "EventRate",
     "HybridSpectrumConfig",
     "ImageCalibration",
     "ImageCalibrator",
@@ -37,6 +42,7 @@ __all__ = [
     "ImageModel",
     "MaskedBaselineConfig",
     "ParticlePrior",
+    "ProjectedEvents",
     "SpectrumCalibration",
     "SpectrumCalibrator",
     "SpectrumDarkCalibration",
@@ -49,6 +55,8 @@ __all__ = [
     "clean_image",
     "clean_spectrum",
     "estimate_temporal_statistics",
+    "fit_event_rate",
+    "project_image_events",
     "read_image_zarr",
     "read_spectrum_zarr",
 ]

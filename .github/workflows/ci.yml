@@ -57,6 +57,9 @@ jobs:
       - name: Run variance-output tests
         run: python tests/test_variance_outputs.py
 
+      - name: Run particle-event tests
+        run: python tests/test_particle_events.py
+
   package:
     name: Build and inspect package
     runs-on: ubuntu-latest

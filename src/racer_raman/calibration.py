@@ -3,23 +3,30 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 from scipy import ndimage as ndi
+from scipy.optimize import nnls
 
 from .charge_prior import select_charge_prior
 from .image import ImageModel, ParticlePrior, build_image_model
 from .spectrum import SpectrumCalibration, build_spectrum_calibration
 
 __all__ = [
+    "EventRate",
     "ImageCalibration",
+    "ProjectedEvents",
     "SpectrumDarkCalibration",
     "TemporalStatistics",
     "calibrate_image",
     "calibrate_spectrum_dark",
     "calibrate_spectrum_reference",
     "estimate_temporal_statistics",
+    "fit_event_rate",
+    "project_image_events",
 ]
 
 
@@ -150,6 +157,92 @@ class SpectrumDarkCalibration:
         """Per-column closed-shutter variance."""
 
         return self.temporal.variance_adu2
+
+
+@dataclass(frozen=True)
+class ProjectedEvents:
+    """Particle events measured in image-mode dark frames, summed down the rows.
+
+    ``column_charges_adu`` holds the charge each event left in each detector
+    column it crossed, one event after another.  ``event_widths`` holds the
+    number of columns each event crossed, so the widths sum to the number of
+    charges.  Build it with ``project_image_events``; to keep one for later,
+    save the two arrays and pass them back to this class.
+    """
+
+    column_charges_adu: np.ndarray
+    event_widths: np.ndarray
+
+    def __post_init__(self) -> None:
+        charges = np.array(self.column_charges_adu, dtype=np.float64, copy=True)
+        widths_raw = np.asarray(self.event_widths)
+        if charges.ndim != 1 or charges.size == 0:
+            raise ValueError("column_charges_adu must be a nonempty 1-D array")
+        if np.any(~np.isfinite(charges)) or np.any(charges <= 0.0):
+            raise ValueError("column_charges_adu must be finite and positive")
+        if (
+            widths_raw.ndim != 1
+            or widths_raw.size == 0
+            or widths_raw.dtype.kind not in "uif"
+        ):
+            raise ValueError("event_widths must be a nonempty 1-D numeric array")
+        widths_float = np.asarray(widths_raw, dtype=np.float64)
+        if (
+            np.any(~np.isfinite(widths_float))
+            or np.any(widths_float < 1.0)
+            or np.any(widths_float != np.floor(widths_float))
+        ):
+            raise ValueError("event_widths must contain whole counts of at least one")
+        widths = widths_float.astype(np.int64)
+        if int(widths.sum()) != charges.size:
+            raise ValueError(
+                "event_widths must sum to the number of column charges"
+            )
+        for array in (charges, widths):
+            array.setflags(write=False)
+        object.__setattr__(self, "column_charges_adu", charges)
+        object.__setattr__(self, "event_widths", widths)
+
+    @property
+    def n_events(self) -> int:
+        """Number of particle events."""
+
+        return int(self.event_widths.size)
+
+
+@dataclass(frozen=True)
+class EventRate:
+    """Particle events per row-summed frame, as a line in the exposure time.
+
+    The rate is never taken below ``floor_events_per_frame``, so a short
+    exposure whose dark frames happened to hold no event still has a prior.
+    Build it with ``fit_event_rate``.
+    """
+
+    intercept_events_per_frame: float
+    slope_events_per_frame_per_second: float
+    floor_events_per_frame: float
+
+    def __post_init__(self) -> None:
+        for name in (
+            "intercept_events_per_frame",
+            "slope_events_per_frame_per_second",
+            "floor_events_per_frame",
+        ):
+            value = float(getattr(self, name))
+            if not np.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+            object.__setattr__(self, name, value)
+
+    def events_per_frame(self, exposure_ms: float) -> float:
+        """Expected particle events in one frame of the given exposure."""
+
+        seconds = _positive_float("exposure_ms", exposure_ms) / 1000.0
+        line = (
+            self.intercept_events_per_frame
+            + self.slope_events_per_frame_per_second * seconds
+        )
+        return float(max(line, self.floor_events_per_frame))
 
 
 def _validated_stack(stack_adu: np.ndarray) -> np.ndarray:
@@ -932,6 +1025,253 @@ def _dark_events(
     )
 
 
+_PILOT_ROW_BLOCK = 8
+_EVENT_FRAME_BATCH = 50
+_MAD_TO_SIGMA = 1.4826
+
+
+def _image_event_scale(
+    frames_adu: Any,
+    *,
+    pilot_frames: int,
+    minimum_sigma_adu: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per-pixel dark level and noise scale from evenly spaced pilot frames.
+
+    The stack is read a few detector rows at a time, so a stack kept on disk
+    is never loaded whole.  Single precision holds detector counts exactly.
+    """
+
+    n_frames, n_rows, n_columns = frames_adu.shape
+    take = np.linspace(0, n_frames - 1, min(pilot_frames, n_frames)).astype(int)
+    master = np.empty((n_rows, n_columns), dtype=np.float32)
+    sigma = np.empty((n_rows, n_columns), dtype=np.float32)
+    for start in range(0, n_rows, _PILOT_ROW_BLOCK):
+        stop = min(start + _PILOT_ROW_BLOCK, n_rows)
+        block = np.asarray(frames_adu[take, start:stop, :], dtype=np.float32)
+        centre = np.median(block, axis=0)
+        spread = np.median(np.abs(block - centre[None]), axis=0)
+        master[start:stop] = centre
+        sigma[start:stop] = np.maximum(_MAD_TO_SIGMA * spread, minimum_sigma_adu)
+    return master, sigma
+
+
+def _projected_stack_events(
+    frames_adu: Any,
+    *,
+    saturation_adu: float,
+    seed_sigma: float,
+    growth_sigma: float,
+    minimum_sigma_adu: float,
+    pilot_frames: int,
+) -> list[tuple[int, int, np.ndarray]]:
+    """Frame index, first column and per-column charge of each usable event.
+
+    An event is a connected group of pixels above ``growth_sigma`` that holds
+    at least one pixel above ``seed_sigma``; diagonal neighbours connect.  Its
+    charge above the dark level is summed down the rows, which is what full
+    vertical binning does before readout.  An event is dropped if it reaches
+    the detector edge or if the rectangle it spans holds a saturated pixel:
+    its charge is not fully measured.
+    """
+
+    master, sigma = _image_event_scale(
+        frames_adu,
+        pilot_frames=pilot_frames,
+        minimum_sigma_adu=minimum_sigma_adu,
+    )
+    n_frames, n_rows, n_columns = frames_adu.shape
+    connectivity = np.ones((3, 3), dtype=bool)
+    events: list[tuple[int, int, np.ndarray]] = []
+    for start in range(0, n_frames, _EVENT_FRAME_BATCH):
+        batch = np.asarray(
+            frames_adu[start : start + _EVENT_FRAME_BATCH],
+            dtype=np.float32,
+        )
+        for offset, frame in enumerate(batch):
+            saturated = ~np.isfinite(frame) | (frame >= saturation_adu)
+            residual = frame - master
+            standardized = residual / sigma
+            seed = ~saturated & (standardized >= seed_sigma)
+            if not np.any(seed):
+                continue
+            labels, _ = ndi.label(
+                ~saturated & (standardized >= growth_sigma),
+                connectivity,
+            )
+            boxes = ndi.find_objects(labels)
+            for label in np.unique(labels[seed]):
+                rows, columns = boxes[int(label) - 1]
+                member = labels[rows, columns] == label
+                at_edge = (
+                    rows.start == 0
+                    or rows.stop == n_rows
+                    or columns.start == 0
+                    or columns.stop == n_columns
+                )
+                if at_edge or np.any(saturated[rows, columns]):
+                    continue
+                charge = np.where(member, residual[rows, columns], 0.0).sum(
+                    axis=0,
+                    dtype=np.float64,
+                )
+                events.append((start + offset, int(columns.start), charge))
+    return events
+
+
+def project_image_events(
+    *dark_frames_adu: Any,
+    saturation_adu: float = 65535.0,
+    seed_sigma: float = 8.0,
+    growth_sigma: float = 3.0,
+    minimum_sigma_adu: float = 0.5,
+    pilot_frames: int = 300,
+) -> ProjectedEvents:
+    """Measure particle events in image-mode dark stacks, summed down the rows.
+
+    Each stack has shape ``(frames, detector rows, detector columns)``.  It
+    may be a NumPy array or anything indexed the same way, such as a Zarr or
+    HDF5 dataset, which is then read a few frames at a time.  The frames must
+    cover the detector rows that the row-summed readout sums, at the same
+    gain.
+
+    Stacks may differ in exposure: a particle deposits its charge at once, so
+    the charge it leaves does not depend on the exposure time.  Each stack is
+    given its own dark level and noise scale, and the events of every stack
+    are pooled.
+    """
+
+    if not dark_frames_adu:
+        raise ValueError("at least one image-mode dark stack is required")
+    saturation = _positive_float("saturation_adu", saturation_adu)
+    seed_threshold = _positive_float("seed_sigma", seed_sigma)
+    growth_threshold = _positive_float("growth_sigma", growth_sigma)
+    if seed_threshold <= growth_threshold:
+        raise ValueError("seed_sigma must be greater than growth_sigma")
+    minimum_sigma = _positive_float("minimum_sigma_adu", minimum_sigma_adu)
+    pilot = _positive_integer("pilot_frames", pilot_frames)
+    charges: list[np.ndarray] = []
+    widths: list[int] = []
+    for frames in dark_frames_adu:
+        if not hasattr(frames, "shape") or not hasattr(frames, "dtype"):
+            frames = np.asarray(frames)
+        shape = tuple(frames.shape)
+        if len(shape) != 3 or shape[0] < 3 or min(shape[1:]) < 3:
+            raise ValueError(
+                "each image-mode dark stack must have shape (at least three "
+                "frames, detector rows, detector columns); reshape a "
+                "(frame, row) table to three dimensions first"
+            )
+        if np.dtype(frames.dtype).kind not in "uif":
+            raise ValueError("image-mode dark stacks must contain numeric values")
+        for _, _, charge in _projected_stack_events(
+            frames,
+            saturation_adu=saturation,
+            seed_sigma=seed_threshold,
+            growth_sigma=growth_threshold,
+            minimum_sigma_adu=minimum_sigma,
+            pilot_frames=pilot,
+        ):
+            charges.append(charge)
+            widths.append(charge.size)
+    if not widths:
+        raise ValueError("image-mode dark stacks contain no usable particle events")
+    return ProjectedEvents(
+        column_charges_adu=np.concatenate(charges),
+        event_widths=np.asarray(widths, dtype=np.int64),
+    )
+
+
+def _event_rate_from_counts(
+    exposure_ms: np.ndarray,
+    n_events: np.ndarray,
+    n_frames: np.ndarray,
+) -> EventRate:
+    """Nonnegative line through the events per frame observed at each exposure.
+
+    Each exposure is weighted by the square root of its frame count.  With a
+    single exposure a slope cannot be identified, so the line is the measured
+    rate.  The floor is half an event in all the frames together.
+    """
+
+    order = np.argsort(exposure_ms)
+    seconds = np.asarray(exposure_ms, dtype=np.float64)[order] / 1000.0
+    frames = np.asarray(n_frames, dtype=np.float64)[order]
+    observed = np.asarray(n_events, dtype=np.float64)[order] / frames
+    if seconds.size == 1:
+        intercept, slope = float(observed[0]), 0.0
+    else:
+        weights = np.sqrt(frames)
+        design = np.column_stack([np.ones_like(seconds), seconds])
+        coefficients, _ = nnls(design * weights[:, None], observed * weights)
+        intercept, slope = float(coefficients[0]), float(coefficients[1])
+    return EventRate(
+        intercept_events_per_frame=intercept,
+        slope_events_per_frame_per_second=slope,
+        floor_events_per_frame=0.5 / (float(frames.sum()) + 1.0),
+    )
+
+
+def fit_event_rate(
+    dark_frames_by_exposure_ms: Mapping[float, np.ndarray],
+    *,
+    saturation_adu: float = 65535.0,
+    temporal_iterations: int = 2,
+    minimum_sigma_adu: float = 0.5,
+    seed_sigma: float = 8.0,
+    growth_sigma: float = 3.0,
+) -> EventRate:
+    """Fit the particle event rate across exposures from row-summed dark stacks.
+
+    The mapping takes an exposure in milliseconds to a closed-shutter stack
+    of shape ``(frames, detector columns)``.  Events are counted in each stack
+    as ``calibrate_spectrum_dark`` counts them, and a nonnegative line is
+    fitted to the events per frame against the exposure time.
+    """
+
+    if not isinstance(dark_frames_by_exposure_ms, Mapping):
+        raise TypeError(
+            "dark_frames_by_exposure_ms must map an exposure in milliseconds "
+            "to a row-summed dark stack"
+        )
+    if len(dark_frames_by_exposure_ms) == 0:
+        raise ValueError("at least one row-summed dark stack is required")
+    saturation = _positive_float("saturation_adu", saturation_adu)
+    seed_threshold = _positive_float("seed_sigma", seed_sigma)
+    growth_threshold = _positive_float("growth_sigma", growth_sigma)
+    if seed_threshold <= growth_threshold:
+        raise ValueError("seed_sigma must be greater than growth_sigma")
+    exposures: list[float] = []
+    n_events: list[int] = []
+    n_frames: list[int] = []
+    for exposure_ms, stack_adu in dark_frames_by_exposure_ms.items():
+        exposure = _positive_float("exposure_ms", exposure_ms)
+        if exposure in exposures:
+            raise ValueError("each exposure may be given only once")
+        data = _validated_stack(stack_adu)
+        temporal = estimate_temporal_statistics(
+            data,
+            saturation_adu=saturation,
+            iterations=temporal_iterations,
+            minimum_sigma_adu=minimum_sigma_adu,
+        )
+        _, widths = _dark_events(
+            data,
+            temporal,
+            saturation_adu=saturation,
+            seed_sigma=seed_threshold,
+            growth_sigma=growth_threshold,
+        )
+        exposures.append(exposure)
+        n_events.append(int(widths.size))
+        n_frames.append(int(data.shape[0]))
+    return _event_rate_from_counts(
+        np.asarray(exposures),
+        np.asarray(n_events),
+        np.asarray(n_frames),
+    )
+
+
 def calibrate_spectrum_dark(
     stack_adu: np.ndarray,
     *,
@@ -943,15 +1283,33 @@ def calibrate_spectrum_dark(
     growth_sigma: float = 3.0,
     maximum_samples: int = 4000,
     seed: int = 20260819,
+    particle_events: ProjectedEvents | None = None,
+    event_rate: EventRate | None = None,
 ) -> SpectrumDarkCalibration:
-    """Calibrate one row-summed exposure from raw closed-shutter frames."""
+    """Calibrate one row-summed exposure from raw closed-shutter frames.
+
+    The stack gives each column's dark level and variance.  The particle
+    charges and widths come from ``particle_events``, measured in image-mode
+    dark frames by ``project_image_events``.  The event rate comes from
+    ``event_rate``, fitted across exposures by ``fit_event_rate``; without it
+    the rate is the one measured in this stack, held above the same floor.
+
+    Without ``particle_events`` the charges are those of the events found in
+    this stack alone.  A row-summed stack holds few events, so that list is
+    short and leaves a large event poorly matched; a warning says so.
+    """
 
     data = _validated_stack(stack_adu)
+    exposure = _positive_float("exposure_ms", exposure_ms)
     saturation = _positive_float("saturation_adu", saturation_adu)
     seed_threshold = _positive_float("seed_sigma", seed_sigma)
     growth_threshold = _positive_float("growth_sigma", growth_sigma)
     if seed_threshold <= growth_threshold:
         raise ValueError("seed_sigma must be greater than growth_sigma")
+    if particle_events is not None and not isinstance(particle_events, ProjectedEvents):
+        raise TypeError("particle_events must be ProjectedEvents")
+    if event_rate is not None and not isinstance(event_rate, EventRate):
+        raise TypeError("event_rate must be EventRate")
     temporal = estimate_temporal_statistics(
         data,
         saturation_adu=saturation,
@@ -965,14 +1323,40 @@ def calibrate_spectrum_dark(
         seed_sigma=seed_threshold,
         growth_sigma=growth_threshold,
     )
-    if widths.size == 0:
-        raise ValueError("closed-shutter stack contains no detected particle events")
+    n_frames = int(data.shape[0])
+    if event_rate is not None:
+        events_per_frame = event_rate.events_per_frame(exposure)
+    elif particle_events is not None:
+        events_per_frame = _event_rate_from_counts(
+            np.asarray([exposure]),
+            np.asarray([widths.size]),
+            np.asarray([n_frames]),
+        ).events_per_frame(exposure)
+    else:
+        events_per_frame = widths.size / n_frames
+    if particle_events is not None:
+        charge_samples = particle_events.column_charges_adu
+        widths = particle_events.event_widths
+    elif widths.size == 0:
+        raise ValueError(
+            "closed-shutter stack contains no detected particle events; "
+            "pass particle_events measured in image-mode dark frames"
+        )
+    else:
+        warnings.warn(
+            f"the particle charge list holds {charge_samples.size} charges "
+            f"from the {widths.size} events found in the row-summed dark "
+            "frames; the published method measures it in image-mode dark "
+            "frames (pass particle_events=project_image_events(...))",
+            UserWarning,
+            stacklevel=2,
+        )
     particle = build_spectrum_calibration(
         charge_samples,
         widths,
-        events_per_frame=widths.size / data.shape[0],
+        events_per_frame=events_per_frame,
         detector_columns=data.shape[1],
-        exposure_ms=exposure_ms,
+        exposure_ms=exposure,
         maximum_samples=maximum_samples,
         seed=seed,
     )

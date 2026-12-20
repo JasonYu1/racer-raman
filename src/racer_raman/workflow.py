@@ -10,7 +10,9 @@ from typing import Any
 import numpy as np
 
 from .calibration import (
+    EventRate,
     ImageCalibration,
+    ProjectedEvents,
     SpectrumDarkCalibration,
     TemporalStatistics,
     calibrate_image,
@@ -385,8 +387,19 @@ class SpectrumCalibrator:
         *,
         exposure_ms: float | None = None,
         saturation_adu: float | None = None,
+        particle_events: ProjectedEvents | None = None,
+        event_rate: EventRate | None = None,
     ) -> SpectrumCalibrator:
-        """Fit a spectrum corrector from dark and open-reference frames."""
+        """Fit a spectrum corrector from dark and open-reference frames.
+
+        ``particle_events`` are the particle charges and widths measured in
+        image-mode dark frames by ``project_image_events``, and ``event_rate``
+        is the event rate fitted across exposures by ``fit_event_rate``.
+        Together they give the calibration of the published method.  Without
+        ``event_rate`` the rate is measured in ``dark_frames_adu``.  Without
+        ``particle_events`` the charges are those of the few events found in
+        ``dark_frames_adu``, which leaves a large event poorly matched.
+        """
 
         detector_columns = _matching_detector_columns(
             dark_frames_adu,
@@ -413,6 +426,8 @@ class SpectrumCalibrator:
             dark_frames,
             exposure_ms=exposure,
             saturation_adu=saturation,
+            particle_events=particle_events,
+            event_rate=event_rate,
         )
         reference = calibrate_spectrum_reference(
             reference_frames,
