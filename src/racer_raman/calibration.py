@@ -1219,7 +1219,7 @@ def project_image_events(
 
     The noise scale of each pixel comes from up to ``pilot_frames`` frames of
     its stack.  Give each stack at least 300 frames and leave ``pilot_frames``
-    at 300 or more: with fewer, read noise is reported as small particle
+    at 300 or more: with fewer, read noise can be reported as small particle
     events, and a warning says so.  Values that are not finite count as
     missing frames at their pixel, so a stack that was only partly written
     draws the same warning.
@@ -1260,7 +1260,10 @@ def project_image_events(
         )
         fewest_scale_frames = min(fewest_scale_frames, scale_values)
         short_stack = short_stack or int(shape[0]) < _RELIABLE_PILOT_FRAMES
-        thin_pixels = thin_pixels or scale_values < min(pilot, int(shape[0]))
+        # missing values are a cause only where they leave too few frames
+        thin_pixels = thin_pixels or scale_values < min(
+            pilot, int(shape[0]), _RELIABLE_PILOT_FRAMES
+        )
         for _, _, charge in events:
             charges.append(charge)
             widths.append(charge.size)
@@ -1283,8 +1286,10 @@ def project_image_events(
             )
         _warn_caller(
             f"the noise scale of an image-mode dark stack rests on "
-            f"{fewest_scale_frames} frames; below {_RELIABLE_PILOT_FRAMES}, "
-            "read noise is reported as small particle events. "
+            f"{fewest_scale_frames} frame"
+            f"{'' if fewest_scale_frames == 1 else 's'}; below "
+            f"{_RELIABLE_PILOT_FRAMES}, read noise can be reported as small "
+            "particle events. "
             + ". ".join(remedies)
         )
     return ProjectedEvents(

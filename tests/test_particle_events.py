@@ -257,12 +257,17 @@ def test_a_short_stack_warns_that_noise_passes_as_events() -> None:
     # what to do about it depends on what left so few frames
     more_frames, more_pilot = "dark frames per stack", "pilot_frames"
     message = said(short)
-    assert more_frames in message and more_pilot not in message
+    assert message == (
+        SHORT_STACK + " rests on 40 frames; below 300, read noise can be "
+        "reported as small particle events. Use at least 300 dark frames "
+        "per stack")
     message = said(full, pilot_frames=299)
     assert more_pilot in message and more_frames not in message
-    message = said(short, pilot_frames=11)
-    assert more_frames in message and more_pilot in message
     assert "not finite" not in message
+    message = said(short, pilot_frames=11)
+    assert message.endswith(
+        "Use at least 300 dark frames per stack. Leave pilot_frames at 300 "
+        "or more")
     # whichever of the stacks is the short one
     assert more_frames in said(short, full) and more_frames in said(full, short)
     # frames that were never written leave fewer frames than the stack holds
@@ -278,8 +283,20 @@ def test_a_short_stack_warns_that_noise_passes_as_events() -> None:
     # one pixel that is finite in three of its frames counts for the stack
     thin = full.copy()
     thin[3:, 2, 3] = np.nan
-    message = said(thin)
-    assert "rests on 3 frames" in message and "not finite" in message
+    for stacks in ((thin,), (thin, full), (full, thin)):
+        message = said(*stacks)
+        assert "rests on 3 frames" in message and "not finite" in message
+        assert more_frames not in message and more_pilot not in message
+    # one frame is one frame
+    lone = full.copy()
+    lone[1:, 2, 3] = np.nan
+    assert "rests on 1 frame; below 300" in said(lone)
+    # a missing value that still leaves 300 frames is not a cause
+    longer = _dark_image_stack(frames=320)
+    longer[0, 2, 3] = np.nan
+    assert not warned(longer, pilot_frames=320)
+    message = said(short, longer, pilot_frames=320)
+    assert more_frames in message and "not finite" not in message
     # a pixel with no finite value has no scale at all, so it is not counted
     dead = full.copy()
     dead[:, 2, 3] = np.nan
