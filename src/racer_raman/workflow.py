@@ -191,18 +191,21 @@ class CorrectionInfo:
     ``variance_adu2`` has one value per detector column, in ADU squared.
 
     From ``SpectrumCalibrator`` it is a variance for each value of the
-    corrected spectrum: the measurement variance plus the posterior
-    uncertainty of the particle charge in that column.  It is an upper bound
-    for a corrected column, whose value is also averaged with its neighbours,
-    and it is not raised where the correction saw no event.  It is ``nan`` on
-    bright bands, where the correction decides by a threshold and has no
-    probability to build a variance from.
+    corrected spectrum: the measurement variance plus the uncertainty of the
+    particle charge in that column, never taken smaller than what remains of
+    the excess once the estimated charge is removed.  It takes no credit for
+    any averaging with neighbouring columns, and it is not raised where the
+    correction saw no event.  It is ``nan`` on bright bands, where the
+    correction decides by a threshold and has no probability to build a
+    variance from.
 
     From ``ImageCalibrator`` it is the variance of ``extracted_spectrum_adu``,
     the profile-weighted estimate of the optical signal summed over the rows
     of each column.  It is conditional on the pixels the correction accepted as
-    particle charge: it grows as pixels are excluded and is infinite where the
-    correction abstained, but it carries no term for a wrong decision.
+    particle charge: it grows as pixels are excluded, but it carries no term
+    for a wrong decision.  It is infinite where the correction abstained or
+    the column lies outside the calibrated profile, and the extracted spectrum
+    beside an infinite variance is not corrected.
     """
 
     corrected_mask: np.ndarray
@@ -223,7 +226,7 @@ class CorrectionInfo:
             if value is None:
                 continue
             array = np.array(value, dtype=np.float64, copy=True)
-            if array.ndim != 1:
+            if array.ndim != 1 or mask.ndim == 0 or array.size != mask.shape[-1]:
                 raise ValueError(f"{name} must have one value per detector column")
             array.setflags(write=False)
             object.__setattr__(self, name, array)

@@ -42,8 +42,8 @@ Calibration and measurement data must use the same exposure, detector readout, b
 
 `correct(..., return_info=True)` also returns `info.variance_adu2`, one value per detector column in ADU squared.
 
-- **RACER-1D**: the measurement variance plus the posterior uncertainty of the particle charge in that column. For a corrected column it is an upper bound, because the corrected value is also averaged with its neighbours. It is not raised where the correction saw no event, and it is `nan` on bright bands, where the correction decides by a threshold and has no probability to build a variance from.
-- **RACER-2D**: the variance of `info.extracted_spectrum_adu`, the profile-weighted estimate of the optical signal in each column. It grows as pixels are excluded as particle charge and is infinite where the correction abstained. It is conditional on those decisions and carries no term for a wrong one.
+- **RACER-1D**: the measurement variance plus the uncertainty of the particle charge in that column. That uncertainty is never taken smaller than what remains of the excess once the estimated charge is removed. The variance takes no credit for the averaging with neighbouring columns that a corrected value receives. It is not raised where the correction saw no event, and it is `nan` on bright bands, where the correction decides by a threshold and has no probability to build a variance from.
+- **RACER-2D**: the variance of `info.extracted_spectrum_adu`, the profile-weighted estimate of the optical signal in each column. It grows as pixels are excluded as particle charge. It is conditional on those decisions and carries no term for a wrong one. It is infinite where the correction abstained, and there the extracted spectrum is not corrected.
 
 ## Examples
 

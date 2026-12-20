@@ -646,8 +646,17 @@ def _bayesian_despike(
     # was subtracted, so the removal is wrong by q v + q (1 - q) m^2 +
     # (q m - estimate)^2 on average.  A column left as measured (estimate
     # zero) therefore carries q (v + m^2): the charge that may still be in it.
+    #
+    # v is not taken at face value.  The posterior runs over the library
+    # samples, so where the library is sparse around the excess it collapses
+    # onto the nearest sample and v goes to zero, however far that sample is
+    # from the excess.  What is left in the column once the estimated charge
+    # is removed shows that error directly, so v is never taken smaller than
+    # the square of it.
+    leftover = residual - mean_charge
+    charge_spread = np.maximum(charge_variance, leftover**2)
     charge_error = (
-        probability * charge_variance
+        probability * charge_spread
         + probability * (1.0 - probability) * mean_charge**2
         + (probability * mean_charge - estimate) ** 2
     )
@@ -814,12 +823,14 @@ def clean_spectrum(
     assignments, posterior values, and the two underlying branch results.
 
     ``details["variance_adu2"]`` is a variance for each returned value: the
-    measurement variance plus the posterior uncertainty of the particle charge
-    in that column, whether that charge was subtracted or left in.  A corrected
-    column is also averaged with its neighbours, which the variance does not
-    credit, so there it is an upper bound.  It is ``nan`` on bright-band
-    columns, where the masked-baseline branch decides by a threshold and has
-    no probability to build a variance from.
+    measurement variance plus the uncertainty of the particle charge in that
+    column, whether that charge was subtracted or left in.  The charge
+    uncertainty is never taken smaller than what remains of the excess once
+    the estimated charge is removed, so a sparse charge library cannot make it
+    vanish.  The variance takes no credit for any averaging with neighbouring
+    columns, and it is not raised where the model sees no event.  It is
+    ``nan`` on bright-band columns, where the masked-baseline branch decides
+    by a threshold and has no probability to build a variance from.
     """
 
     values, variance = _validated_measurement(spectrum, variance_adu2)
