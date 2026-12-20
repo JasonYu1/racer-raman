@@ -54,6 +54,9 @@ jobs:
       - name: Run row-summed tests
         run: python tests/test_spectrum_reference.py
 
+      - name: Run variance-output tests
+        run: python tests/test_variance_outputs.py
+
   package:
     name: Build and inspect package
     runs-on: ubuntu-latest

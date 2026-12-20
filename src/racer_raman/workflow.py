@@ -186,10 +186,29 @@ def _spectrum_measurement(
 
 @dataclass(frozen=True, slots=True)
 class CorrectionInfo:
-    """Small summary of the values changed by one correction."""
+    """Small summary of one correction: what changed, and how certain it is.
+
+    ``variance_adu2`` has one value per detector column, in ADU squared.
+
+    From ``SpectrumCalibrator`` it is a variance for each value of the
+    corrected spectrum: the measurement variance plus the posterior
+    uncertainty of the particle charge in that column.  It is an upper bound
+    for a corrected column, whose value is also averaged with its neighbours,
+    and it is not raised where the correction saw no event.  It is ``nan`` on
+    bright bands, where the correction decides by a threshold and has no
+    probability to build a variance from.
+
+    From ``ImageCalibrator`` it is the variance of ``extracted_spectrum_adu``,
+    the profile-weighted estimate of the optical signal summed over the rows
+    of each column.  It is conditional on the pixels the correction accepted as
+    particle charge: it grows as pixels are excluded and is infinite where the
+    correction abstained, but it carries no term for a wrong decision.
+    """
 
     corrected_mask: np.ndarray
     removed_charge_adu: float
+    variance_adu2: np.ndarray | None = None
+    extracted_spectrum_adu: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         mask = np.array(self.corrected_mask, dtype=bool, copy=True)
@@ -199,6 +218,15 @@ class CorrectionInfo:
         mask.setflags(write=False)
         object.__setattr__(self, "corrected_mask", mask)
         object.__setattr__(self, "removed_charge_adu", removed)
+        for name in ("variance_adu2", "extracted_spectrum_adu"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            array = np.array(value, dtype=np.float64, copy=True)
+            if array.ndim != 1:
+                raise ValueError(f"{name} must have one value per detector column")
+            array.setflags(write=False)
+            object.__setattr__(self, name, array)
 
     @property
     def event_found(self) -> bool:
@@ -299,11 +327,12 @@ class ImageCalibrator:
         if np.any(~np.isfinite(raw)):
             raise ValueError("raw_image_adu must be finite")
         raw64 = np.asarray(raw, dtype=np.float64)
-        cleaned64 = clean_image(
+        cleaned64, details = clean_image(
             raw64,
             self._calibration.background_adu,
             self._calibration.model,
             config=self._config,
+            return_details=True,
         )
         changed = np.asarray(cleaned64 != raw64, dtype=bool)
         if np.any(changed):
@@ -315,7 +344,12 @@ class ImageCalibrator:
             removed = 0.0
         if not return_info:
             return corrected
-        return corrected, CorrectionInfo(changed, removed)
+        return corrected, CorrectionInfo(
+            changed,
+            removed,
+            variance_adu2=details["spectrum_variance"],
+            extracted_spectrum_adu=details["spectrum"],
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,11 +449,12 @@ class SpectrumCalibrator:
         raw64 = np.asarray(raw, dtype=np.float64)
         frame_offset = float(np.median(raw64 - self._reference.master_adu))
         work = raw64 - self._dark.master_adu - frame_offset
-        cleaned_work = clean_spectrum(
+        cleaned_work, details = clean_spectrum(
             work,
             self._reference.variance_adu2,
             self._dark.particle_calibration,
             config=self._config,
+            return_details=True,
         )
         changed = np.asarray(cleaned_work != work, dtype=bool)
         if np.any(changed):
@@ -431,7 +466,11 @@ class SpectrumCalibrator:
             removed = 0.0
         if not return_info:
             return corrected
-        return corrected, CorrectionInfo(changed, removed)
+        return corrected, CorrectionInfo(
+            changed,
+            removed,
+            variance_adu2=details["variance_adu2"],
+        )
 
     def correct_many(
         self,

@@ -641,6 +641,17 @@ def _bayesian_despike(
 
     corrected = values - estimate
     blend_weight = np.zeros_like(values)
+    # Variance of each returned value.  With probability q a column holds
+    # particle charge of posterior mean m and variance v, and `estimate` of it
+    # was subtracted, so the removal is wrong by q v + q (1 - q) m^2 +
+    # (q m - estimate)^2 on average.  A column left as measured (estimate
+    # zero) therefore carries q (v + m^2): the charge that may still be in it.
+    charge_error = (
+        probability * charge_variance
+        + probability * (1.0 - probability) * mean_charge**2
+        + (probability * mean_charge - estimate) ** 2
+    )
+    result_variance = variance + charge_error
     if config.local_blend:
         removed_variance = (
             probability * charge_variance
@@ -686,15 +697,24 @@ def _bayesian_despike(
             corrected,
         )
         corrected = np.where(estimate > 0.0, blended, values)
+        # The reported variance takes no credit for this blend.  Adding the
+        # two precisions would put a corrected column well below its
+        # measurement variance, but the local estimate is an average of the
+        # neighbouring columns: it is biased wherever the spectrum has
+        # structure, and its error is shared with those neighbours.  Against
+        # measured events that smaller variance covered too few true values,
+        # so the variance stays that of the column's own measurement.
 
     return {
         "spectrum": corrected,
+        "variance_adu2": result_variance,
         "mask": probability >= float(config.report_threshold),
         "posterior": probability,
         "event_model_adu": estimate,
         "continuum_adu": continuum,
         "width_log_factor": width_factor,
         "excursion_width": widths,
+        "charge_mean_adu": mean_charge,
         "charge_variance_adu2": charge_variance,
         "local_blend_weight": blend_weight,
         "iterations": iterations,
@@ -792,6 +812,14 @@ def clean_spectrum(
     The returned array preserves every column that neither branch corrects
     bit-for-bit.  Set ``return_details=True`` to also receive masks, branch
     assignments, posterior values, and the two underlying branch results.
+
+    ``details["variance_adu2"]`` is a variance for each returned value: the
+    measurement variance plus the posterior uncertainty of the particle charge
+    in that column, whether that charge was subtracted or left in.  A corrected
+    column is also averaged with its neighbours, which the variance does not
+    credit, so there it is an upper bound.  It is ``nan`` on bright-band
+    columns, where the masked-baseline branch decides by a threshold and has
+    no probability to build a variance from.
     """
 
     values, variance = _validated_measurement(spectrum, variance_adu2)
@@ -823,6 +851,11 @@ def clean_spectrum(
         )
         details = {
             "spectrum": corrected,
+            "variance_adu2": np.where(
+                band_mask,
+                np.nan,
+                np.asarray(bayesian["variance_adu2"], dtype=float),
+            ),
             "mask": flagged,
             "event_model_adu": values - corrected,
             "band_mask": band_mask,

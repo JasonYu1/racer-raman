@@ -38,6 +38,13 @@ from racer_raman import ImageCalibrator, SpectrumCalibrator
 
 Calibration and measurement data must use the same exposure, detector readout, binning, gain, and region of interest.
 
+## Uncertainty
+
+`correct(..., return_info=True)` also returns `info.variance_adu2`, one value per detector column in ADU squared.
+
+- **RACER-1D**: the measurement variance plus the posterior uncertainty of the particle charge in that column. For a corrected column it is an upper bound, because the corrected value is also averaged with its neighbours. It is not raised where the correction saw no event, and it is `nan` on bright bands, where the correction decides by a threshold and has no probability to build a variance from.
+- **RACER-2D**: the variance of `info.extracted_spectrum_adu`, the profile-weighted estimate of the optical signal in each column. It grows as pixels are excluded as particle charge and is infinite where the correction abstained. It is conditional on those decisions and carries no term for a wrong one.
+
 ## Examples
 
 - [RACER-2D, image readout](https://github.com/JasonYu1/racer-raman/blob/main/notebooks/racer-2d.ipynb)
