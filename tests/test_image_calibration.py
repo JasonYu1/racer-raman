@@ -19,7 +19,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from racer_raman import calibrate_image  # noqa: E402
+from racer_raman import (  # noqa: E402
+    ImageCalibrator,
+    calibrate_image,
+    fit_instrument_background,
+)
 from racer_raman import calibration as cal  # noqa: E402
 
 GAIN = 0.7
@@ -113,6 +117,74 @@ def test_shot_term_uses_the_diffuse_level_not_the_dark_pedestal():
     assert abs(median - specified) < 0.5 * specified, (
         "detector variance %.1f is not the specified %.1f "
         "(the dark-pedestal version would be %.1f)" % (median, specified, wrong))
+
+
+def test_subtracted_background_still_adds_its_shot_noise():
+    """B^inst is light: subtracting it must not remove its shot noise."""
+
+    dark, sample = _detector()
+    bright = 160.0
+    plain = calibrate_image(
+        dark, sample, np.zeros((ROWS, COLUMNS)), gain_e_per_adu=GAIN)
+    lit = calibrate_image(
+        dark, sample + bright, np.full((ROWS, COLUMNS), bright),
+        gain_e_per_adu=GAIN)
+    added = (np.median(lit.model.support_detector_variance_adu2)
+             - np.median(plain.model.support_detector_variance_adu2))
+    assert abs(added - bright / GAIN) < 0.02 * bright / GAIN, added
+
+
+def _series(level: np.ndarray) -> dict:
+    """Closed and open stacks at three exposures over a fixed light level."""
+
+    rng = np.random.default_rng(7)
+    rate = np.linspace(0.0, 0.5, ROWS)[:, None] * np.ones((1, COLUMNS))
+    series = {}
+    for exposure in (200, 1000, 5000):
+        closed = PEDESTAL + rng.normal(0.0, READ_SIGMA, (15, ROWS, COLUMNS))
+        opened = (PEDESTAL + level + rate * exposure
+                  + rng.normal(0.0, READ_SIGMA, (15, ROWS, COLUMNS)))
+        opened[4, 30:33, 10:12] += 5000.0
+        series[exposure] = (closed, opened)
+    return series
+
+
+def test_exposure_series_recovers_the_fixed_light_level():
+    """B^inst is the intercept of open minus closed against exposure."""
+
+    level = 50.0 + 40.0 * np.sin(np.arange(COLUMNS) / 5.0) * np.ones((ROWS, 1))
+    error = fit_instrument_background(_series(level)) - level
+    assert abs(np.median(error)) < 0.5, np.median(error)
+    assert np.std(error) < READ_SIGMA, np.std(error)
+
+
+def test_one_exposure_is_enough_and_means_a_zero_background():
+    dark, sample = _detector()
+    default = ImageCalibrator.fit(dark, sample).correct(sample[3])
+    zero = ImageCalibrator.fit(
+        dark, sample, np.zeros((ROWS, COLUMNS))).correct(sample[3])
+    assert np.array_equal(default, zero)
+
+
+def test_exposure_series_is_used_and_checked():
+    dark, sample = _detector()
+    series = _series(np.full((ROWS, COLUMNS), 30.0))
+    fitted = ImageCalibrator.fit(dark, sample, exposure_series=series)
+    given = ImageCalibrator.fit(
+        dark, sample, fit_instrument_background(series))
+    assert np.array_equal(fitted.correct(sample[3]), given.correct(sample[3]))
+    for bad in (
+        lambda: ImageCalibrator.fit(
+            dark, sample, np.zeros((ROWS, COLUMNS)), exposure_series=series),
+        lambda: fit_instrument_background({200: series[200]}),
+        lambda: fit_instrument_background(
+            {200: series[200], 1000: (series[1000][0][:, :-1],) * 2}),
+    ):
+        try:
+            bad()
+        except ValueError:
+            continue
+        raise AssertionError("a bad exposure series was accepted")
 
 
 def test_profile_support_respects_the_relative_floor():

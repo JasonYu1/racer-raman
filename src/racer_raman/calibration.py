@@ -832,7 +832,18 @@ def calibrate_image(
     # the detector pedestal, which carries no shot noise; using it inflates
     # the detector variance by roughly the pedestal-to-diffuse ratio and
     # collapses every event z-score in Algorithm S1b.
-    detector_variance = dark_variance + np.clip(diffuse, 0.0, None)[None, :] / gain
+    # B^inst is light too: it is subtracted from the signal, but its shot noise
+    # stays in every pixel, so the level used here includes it.
+    light = np.empty(dark.shape[2], dtype=np.float64)
+    for column in range(dark.shape[2]):
+        rows = ~trace_mask[:, column]
+        light[column] = float(
+            np.median(
+                sample_template[rows, column] + instrument_background[rows, column]
+            )
+        )
+    light = ndi.median_filter(light, size=profile_width, mode="nearest")
+    detector_variance = dark_variance + np.clip(light, 0.0, None)[None, :] / gain
     numerator = np.sum(profile * optical_template / detector_variance, axis=0)
     denominator = np.sum(profile * profile / detector_variance, axis=0)
     template_spectrum = np.divide(
@@ -1340,6 +1351,86 @@ def _exposure_key_ms(value: Any) -> float:
         return _positive_float("exposure_ms", value)
     except TypeError:
         raise TypeError("each exposure must be a number, in milliseconds") from None
+
+
+def fit_instrument_background(
+    exposure_series: Mapping[float, tuple[np.ndarray, np.ndarray]],
+    *,
+    open_frames: int = 9,
+    closed_frames: int = 31,
+) -> np.ndarray:
+    """Measure the fixed light level of each pixel from an exposure series.
+
+    The mapping takes an exposure in milliseconds to a pair of stacks,
+    ``(closed_shutter, open_shutter)``, each of shape
+    ``(frames, detector rows, detector columns)``.  Sample signal grows with
+    exposure time and the instrumental background B^inst does not, so a line
+    is fitted to each pixel's open-minus-closed level against exposure and
+    its intercept is returned, in ADU.
+
+    Medians over a few evenly spaced frames keep particle events out.  A
+    stack may be an array or an array-like store that is indexed by frame.
+    """
+
+    if not isinstance(exposure_series, Mapping):
+        raise TypeError(
+            "exposure_series must map an exposure in milliseconds to a "
+            "(closed_shutter, open_shutter) pair of image stacks"
+        )
+    if len(exposure_series) < 2:
+        raise ValueError(
+            "exposure_series needs image stacks at two or more exposures; "
+            "with one, leave it out"
+        )
+    n_open = _positive_integer("open_frames", open_frames)
+    n_closed = _positive_integer("closed_frames", closed_frames)
+    exposures: list[float] = []
+    levels: list[np.ndarray] = []
+    for exposure_ms, pair in exposure_series.items():
+        exposure = _exposure_key_ms(exposure_ms)
+        if exposure in exposures:
+            raise ValueError("each exposure may be given only once")
+        if not isinstance(pair, tuple | list) or len(pair) != 2:
+            raise TypeError(
+                "each exposure needs a (closed_shutter, open_shutter) pair"
+            )
+        closed = _stack_median("closed_shutter", pair[0], n_closed)
+        opened = _stack_median("open_shutter", pair[1], n_open)
+        if closed.shape != opened.shape or (
+            levels and levels[0].shape != opened.shape
+        ):
+            raise ValueError(
+                "every image stack in exposure_series must have the same "
+                "detector rows and columns"
+            )
+        exposures.append(exposure)
+        levels.append(opened - closed)
+    time = np.asarray(exposures, dtype=np.float64)
+    level = np.stack(levels)
+    centred = time - time.mean()
+    slope = np.tensordot(centred, level, axes=1) / np.sum(centred**2)
+    return level.mean(axis=0) - slope * time.mean()
+
+
+def _stack_median(name: str, stack: Any, maximum: int) -> np.ndarray:
+    shape = getattr(stack, "shape", None)
+    if shape is None:
+        stack = np.asarray(stack)
+        shape = stack.shape
+    if len(shape) != 3 or int(shape[0]) < 3:
+        raise ValueError(
+            f"{name} must have shape "
+            "(at least three frames, detector rows, detector columns)"
+        )
+    frames = np.stack(
+        [
+            np.asarray(stack[int(index)], dtype=np.float64)
+            for index in _evenly_spaced_indices(int(shape[0]), max(3, maximum))
+        ]
+    )
+    if np.any(~np.isfinite(frames)):
+        raise ValueError(f"{name} must contain finite detector values")
+    return np.median(frames, axis=0)
 
 
 def fit_event_rate(

@@ -11,6 +11,7 @@ from .calibration import (
     calibrate_spectrum_reference,
     estimate_temporal_statistics,
     fit_event_rate,
+    fit_instrument_background,
     project_image_events,
 )
 from .image import (
@@ -56,6 +57,7 @@ __all__ = [
     "clean_spectrum",
     "estimate_temporal_statistics",
     "fit_event_rate",
+    "fit_instrument_background",
     "project_image_events",
     "read_image_zarr",
     "read_spectrum_zarr",

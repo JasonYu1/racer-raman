@@ -28,10 +28,10 @@ from racer_raman import ImageCalibrator, SpectrumCalibrator
 ## Workflow
 
 1. Supply matching closed-shutter and open-shutter calibration acquisitions.
-   The image path also requires a per-pixel instrumental background map
-   (`instrument_background_adu`), fitted separately over an open-shutter
-   exposure series; the calibration performs no exposure-series fit of its
-   own and will not run without it.
+   For images, frames at two or more exposures are optional: pass them as
+   `exposure_series={exposure_ms: (closed_shutter, open_shutter)}`. RACER-2D
+   then also measures the light level that does not grow with exposure time.
+   With one exposure, that level is taken as zero.
 2. Fit an image or spectrum calibrator.
 3. Pass it one or more raw measurements.
 4. Receive corrected output when an event is detected, or an unchanged copy when no correction is needed.

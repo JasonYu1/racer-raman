@@ -18,6 +18,7 @@ from .calibration import (
     calibrate_image,
     calibrate_spectrum_dark,
     calibrate_spectrum_reference,
+    fit_instrument_background,
 )
 from .image import ImageConfig, clean_image
 from .spectrum import HybridSpectrumConfig, clean_spectrum
@@ -265,19 +266,22 @@ class ImageCalibrator:
         cls,
         dark_frames_adu: Any,
         sample_frames_adu: Any,
-        instrument_background_adu: Any,
+        instrument_background_adu: Any = None,
         *,
+        exposure_series: Mapping[float, tuple[Any, Any]] | None = None,
         gain_e_per_adu: float | None = None,
         saturation_adu: float | None = None,
     ) -> ImageCalibrator:
         """Fit an image corrector from dark and open-shutter sample frames.
 
-        ``instrument_background_adu`` is the per-pixel instrumental
-        background map B^inst, fitted separately over an open-shutter
-        exposure series. Algorithm S1a step 8 requires it: this calibration
-        performs no exposure-series fit of its own, so it cannot recover the
-        map and will not proceed without one. Pass a zero map only when the
-        instrument genuinely has no measured instrumental background.
+        Closed- and open-shutter frames at the exposure in use are enough.
+        ``exposure_series`` adds both kinds of frames at two or more
+        exposures, ``{exposure_ms: (closed_shutter, open_shutter)}``.  The
+        fixed light level of each pixel, B^inst, is then measured and
+        subtracted.  Without it that level is taken as zero.
+
+        ``instrument_background_adu`` gives the same map directly, for a
+        caller who already has it.
         """
 
         detector_columns = _matching_detector_columns(
@@ -299,10 +303,37 @@ class ImageCalibrator:
         dark = _image_stack("dark_frames_adu", dark_frames_adu)
         sample = _image_stack("sample_frames_adu", sample_frames_adu)
         _validate_matching_image_rows(dark_frames_adu, sample_frames_adu)
+        if instrument_background_adu is not None and exposure_series is not None:
+            raise ValueError(
+                "give exposure_series or instrument_background_adu, not both"
+            )
+        if exposure_series is not None:
+            if not isinstance(exposure_series, Mapping):
+                raise TypeError(
+                    "exposure_series must map an exposure in milliseconds to "
+                    "a (closed_shutter, open_shutter) pair of image stacks"
+                )
+            background = fit_instrument_background(
+                {
+                    exposure: tuple(
+                        _image_stack("exposure_series", stack)
+                        if _is_dataframe(stack)
+                        else stack
+                        for stack in pair
+                    )
+                    for exposure, pair in exposure_series.items()
+                }
+            )
+        elif instrument_background_adu is not None:
+            background = _numeric_array(
+                "instrument_background_adu", instrument_background_adu
+            )
+        else:
+            background = np.zeros(dark.shape[1:], dtype=np.float64)
         calibration = calibrate_image(
             dark,
             sample,
-            _numeric_array("instrument_background_adu", instrument_background_adu),
+            background,
             gain_e_per_adu=gain,
             saturation_adu=saturation,
         )
