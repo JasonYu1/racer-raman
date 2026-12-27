@@ -811,38 +811,13 @@ def _bright_band_mask(
     return widths > float(config.band_minimum_width)
 
 
-def clean_spectrum(
-    spectrum: np.ndarray,
-    variance_adu2: np.ndarray,
+def _clean_with_noise(
+    values: np.ndarray,
+    variance: np.ndarray,
     calibration: SpectrumCalibration,
-    *,
-    config: HybridSpectrumConfig | None = None,
-    return_details: bool = False,
-) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
-    """Remove cosmic-ray events from one dark- and offset-corrected spectrum.
-
-    The returned array preserves every column that neither branch corrects
-    bit-for-bit.  Set ``return_details=True`` to also receive masks, branch
-    assignments, posterior values, and the two underlying branch results.
-
-    ``details["variance_adu2"]`` is a variance for each returned value: the
-    measurement variance plus the uncertainty of the particle charge in that
-    column, whether that charge was subtracted or left in.  The charge
-    uncertainty is never taken smaller than what remains of the excess once
-    the estimated charge is removed, so a sparse charge library cannot make it
-    vanish.  The variance takes no credit for any averaging with neighbouring
-    columns, and it is not raised where the model sees no event.  It is
-    ``nan`` on bright-band columns, where the masked-baseline branch decides
-    by a threshold and has no probability to build a variance from.
-    """
-
-    values, variance = _validated_measurement(spectrum, variance_adu2)
-    if not isinstance(calibration, SpectrumCalibration):
-        raise TypeError("calibration must be a SpectrumCalibration")
-    if config is None:
-        config = HybridSpectrumConfig()
-    elif not isinstance(config, HybridSpectrumConfig):
-        raise TypeError("config must be a HybridSpectrumConfig")
+    config: HybridSpectrumConfig,
+) -> dict[str, Any]:
+    """Run both branches once, with one noise variance, and switch."""
 
     bayesian = _bayesian_despike(values, variance, calibration, config.bayes)
     if not config.use_masked_baseline_on_bands:
@@ -878,6 +853,81 @@ def clean_spectrum(
             "masked_result": masked,
             "config": config,
         }
+    details["noise_variance_adu2"] = variance.copy()
+    return details
+
+
+def _with_shot_noise(
+    light_adu: np.ndarray,
+    detector_variance_adu2: np.ndarray,
+    gain_e_per_adu: float,
+) -> np.ndarray:
+    """Detector variance plus the shot noise of the light, in ADU squared."""
+
+    return detector_variance_adu2 + np.maximum(light_adu, 0.0) / gain_e_per_adu
+
+
+def clean_spectrum(
+    spectrum: np.ndarray,
+    variance_adu2: np.ndarray,
+    calibration: SpectrumCalibration,
+    *,
+    gain_e_per_adu: float | None = None,
+    config: HybridSpectrumConfig | None = None,
+    return_details: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
+    """Remove cosmic-ray events from one dark-corrected spectrum.
+
+    With ``gain_e_per_adu``, the detector gain in electrons per ADU, the noise
+    is calculated as in the article.  ``variance_adu2`` is then the variance
+    of each column with the shutter closed, and the variance of the light in
+    that column, its value divided by the gain, is added; a value below zero
+    adds nothing.  The correction runs twice, the second time with the noise
+    calculated from the result of the first, so that the charge of an event
+    does not count as light.
+
+    Without it, ``variance_adu2`` is taken as the whole noise variance of the
+    spectrum, and the correction runs once.
+
+    The returned array preserves every column that neither branch corrects
+    bit-for-bit.  Set ``return_details=True`` to also receive masks, branch
+    assignments, posterior values, and the two underlying branch results.
+    ``details["noise_variance_adu2"]`` is the noise variance they used.
+
+    ``details["variance_adu2"]`` is a variance for each returned value: the
+    noise variance plus the uncertainty of the particle charge in that
+    column, whether that charge was subtracted or left in.  The charge
+    uncertainty is never taken smaller than what remains of the excess once
+    the estimated charge is removed, so a sparse charge library cannot make it
+    vanish.  The variance takes no credit for any averaging with neighbouring
+    columns, and it is not raised where the model sees no event.  It is
+    ``nan`` on bright-band columns, where the masked-baseline branch decides
+    by a threshold and has no probability to build a variance from.
+    """
+
+    values, variance = _validated_measurement(spectrum, variance_adu2)
+    if not isinstance(calibration, SpectrumCalibration):
+        raise TypeError("calibration must be a SpectrumCalibration")
+    if config is None:
+        config = HybridSpectrumConfig()
+    elif not isinstance(config, HybridSpectrumConfig):
+        raise TypeError("config must be a HybridSpectrumConfig")
+
+    if gain_e_per_adu is None:
+        details = _clean_with_noise(values, variance, calibration, config)
+    else:
+        gain = float(gain_e_per_adu)
+        if not np.isfinite(gain) or gain <= 0.0:
+            raise ValueError("gain_e_per_adu must be finite and positive")
+        details = _clean_with_noise(
+            values, _with_shot_noise(values, variance, gain), calibration, config
+        )
+        light = np.asarray(details["spectrum"], dtype=float)
+        # A second run would repeat the first where that changed nothing.
+        if not np.array_equal(light, values):
+            details = _clean_with_noise(
+                values, _with_shot_noise(light, variance, gain), calibration, config
+            )
 
     cleaned = np.asarray(details["spectrum"], dtype=float)
     if return_details:

@@ -17,15 +17,23 @@ from .calibration import (
     TemporalStatistics,
     _fit_exposure_series,
     _nearly_saturated_adu,
+    _warn_caller,
     calibrate_image,
     calibrate_spectrum_dark,
-    calibrate_spectrum_reference,
 )
 from .image import ImageConfig, clean_image
 from .optical_profile import usual_half_width
 from .spectrum import HybridSpectrumConfig, clean_spectrum
 
 __all__ = ["CorrectionInfo", "ImageCalibrator", "SpectrumCalibrator"]
+
+# Gain of the camera of the article, in electrons per ADU.
+_ARTICLE_GAIN_E_PER_ADU = 0.7
+_REFERENCE_NOT_USED = (
+    "open-shutter reference spectra are not used any more: the noise of a "
+    "spectrum is calculated from the closed-shutter spectra, the detector "
+    "gain and the spectrum itself"
+)
 
 
 def _is_dataframe(value: object) -> bool:
@@ -102,8 +110,11 @@ def _resolved_positive_float(
 ) -> float:
     candidate: Any = explicit
     if candidate is None:
+        # An attribute that is None says that the value is not known.
         inferred = [
-            attrs[name] for value in values if name in (attrs := _metadata(value))
+            attrs[name]
+            for value in values
+            if (attrs := _metadata(value)).get(name) is not None
         ]
         if inferred:
             converted = [float(value) for value in inferred]
@@ -213,16 +224,21 @@ def _spectrum_measurement(
 class CorrectionInfo:
     """Small summary of one correction: what changed, and how certain it is.
 
+    ``corrected_mask`` marks the pixels or columns whose value changed.  In a
+    row-summed spectrum the article also reports columns that are likely part
+    of an event but are left as measured; these are in ``details["mask"]`` of
+    ``clean_spectrum``, and the bright bands in ``details["band_mask"]``.
+
     ``variance_adu2`` has one value per detector column, in ADU squared.
 
     From ``SpectrumCalibrator`` it is a variance for each value of the
-    corrected spectrum: the measurement variance plus the uncertainty of the
-    particle charge in that column, never taken smaller than what remains of
-    the excess once the estimated charge is removed.  It takes no credit for
-    any averaging with neighbouring columns, and it is not raised where the
-    correction saw no event.  It is ``nan`` on bright bands, where the
-    correction decides by a threshold and has no probability to build a
-    variance from.
+    corrected spectrum: the noise variance of the measurement plus the
+    uncertainty of the particle charge in that column, never taken smaller
+    than what remains of the excess once the estimated charge is removed.
+    It takes no credit for any averaging with neighbouring columns, and it is
+    not raised where the correction saw no event.  It is ``nan`` on bright
+    bands, where the correction decides by a threshold and has no probability
+    to build a variance from.
 
     From ``ImageCalibrator`` it is the variance of ``extracted_spectrum_adu``,
     the profile-weighted estimate of the optical signal summed over the rows
@@ -345,7 +361,7 @@ class ImageCalibrator:
             "gain_e_per_adu",
             gain_e_per_adu,
             tuple(given),
-            default=0.7,
+            default=_ARTICLE_GAIN_E_PER_ADU,
         )
         saturation = _resolved_positive_float(
             "saturation_adu",
@@ -449,38 +465,58 @@ class ImageCalibrator:
 
 @dataclass(frozen=True, slots=True)
 class SpectrumCalibrator:
-    """Fit once from spectrum stacks and correct raw row-summed spectra."""
+    """Fit once from closed-shutter spectra and correct raw row-summed spectra."""
 
     _dark: SpectrumDarkCalibration = field(repr=False)
-    _reference: TemporalStatistics = field(repr=False)
+    # Not used: the noise is calculated, no longer measured in open-shutter
+    # spectra.  The place is kept for callers that build this object directly.
+    _reference: TemporalStatistics | None = field(repr=False)
     _saturation_adu: float = field(repr=False)
     _config: HybridSpectrumConfig = field(repr=False)
     _detector_columns: tuple[Any, ...] | None = field(repr=False, default=None)
+    _gain_e_per_adu: float | None = field(repr=False, default=None)
 
     def __post_init__(self) -> None:
         if not isinstance(self._dark, SpectrumDarkCalibration):
             raise TypeError("_dark must be SpectrumDarkCalibration")
-        if not isinstance(self._reference, TemporalStatistics):
-            raise TypeError("_reference must be TemporalStatistics")
         if not isinstance(self._config, HybridSpectrumConfig):
             raise TypeError("_config must be HybridSpectrumConfig")
-        saturation = float(self._saturation_adu)
-        if not np.isfinite(saturation) or saturation <= 0.0:
-            raise ValueError("_saturation_adu must be finite and positive")
-        object.__setattr__(self, "_saturation_adu", saturation)
+        if self._reference is not None:
+            _warn_caller(_REFERENCE_NOT_USED, DeprecationWarning)
+        if self._gain_e_per_adu is None:
+            _warn_caller(
+                "gain_e_per_adu is not given, so the shot noise is calculated "
+                f"with {_ARTICLE_GAIN_E_PER_ADU:g} electrons per ADU, the gain "
+                "of the camera of the article; give the gain of your camera"
+            )
+            object.__setattr__(self, "_gain_e_per_adu", _ARTICLE_GAIN_E_PER_ADU)
+        for name in ("_saturation_adu", "_gain_e_per_adu"):
+            value = float(getattr(self, name))
+            if not np.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{name} must be finite and positive")
+            object.__setattr__(self, name, value)
 
     @classmethod
     def fit(
         cls,
         dark_frames_adu: Any,
-        reference_frames_adu: Any,
+        reference_frames_adu: Any = None,
         *,
         exposure_ms: float | None = None,
+        gain_e_per_adu: float | None = None,
         saturation_adu: float | None = None,
         particle_events: ProjectedEvents | None = None,
         event_rate: EventRate | None = None,
     ) -> SpectrumCalibrator:
-        """Fit a spectrum corrector from dark and open-reference frames.
+        """Fit a spectrum corrector from closed-shutter spectra.
+
+        ``dark_frames_adu`` gives the level and the noise of each column with
+        the shutter closed.  ``gain_e_per_adu`` is the detector gain in
+        electrons per ADU.  From these two and the brightness of a spectrum
+        its noise is calculated, so no open-shutter spectra are needed.
+        ``reference_frames_adu``, the open-shutter spectra in which earlier
+        versions measured the noise, is still accepted, but nothing except its
+        attributes is read.
 
         ``particle_events`` are the particle charges and widths measured in
         image-mode dark frames by ``project_image_events``, and ``event_rate``
@@ -491,45 +527,44 @@ class SpectrumCalibrator:
         ``dark_frames_adu``, which leaves a large event poorly matched.
         """
 
-        detector_columns = _matching_detector_columns(
-            dark_frames_adu,
-            reference_frames_adu,
-        )
+        if reference_frames_adu is not None:
+            _warn_caller(_REFERENCE_NOT_USED, DeprecationWarning)
+        given = (dark_frames_adu, reference_frames_adu)
+        detector_columns = _matching_detector_columns(dark_frames_adu)
         exposure = _resolved_positive_float(
             "exposure_ms",
             exposure_ms,
-            (dark_frames_adu, reference_frames_adu),
+            given,
             default=None,
         )
         saturation = _resolved_positive_float(
             "saturation_adu",
             saturation_adu,
-            (dark_frames_adu, reference_frames_adu),
+            given,
             default=65535.0,
         )
-        dark_frames = _spectrum_stack("dark_frames_adu", dark_frames_adu)
-        reference_frames = _spectrum_stack(
-            "reference_frames_adu",
-            reference_frames_adu,
-        )
+        gain = gain_e_per_adu
+        if any(_metadata(value).get("gain_e_per_adu") is not None for value in given):
+            gain = _resolved_positive_float(
+                "gain_e_per_adu",
+                gain_e_per_adu,
+                given,
+                default=None,
+            )
         dark = calibrate_spectrum_dark(
-            dark_frames,
+            _spectrum_stack("dark_frames_adu", dark_frames_adu),
             exposure_ms=exposure,
             saturation_adu=saturation,
             particle_events=particle_events,
             event_rate=event_rate,
         )
-        reference = calibrate_spectrum_reference(
-            reference_frames,
-            dark,
-            saturation_adu=saturation,
-        )
         return cls(
             dark,
-            reference,
+            None,
             saturation,
             HybridSpectrumConfig(),
             detector_columns,
+            gain,
         )
 
     def correct(
@@ -547,7 +582,7 @@ class SpectrumCalibrator:
         )
         if raw.ndim != 1:
             raise ValueError("raw_spectrum_adu must be a 1-D spectrum")
-        if raw.size != self._reference.master_adu.size:
+        if raw.size != self._dark.master_adu.size:
             raise ValueError("raw_spectrum_adu size does not match calibration")
         if np.any(~np.isfinite(raw)):
             raise ValueError("raw_spectrum_adu must be finite")
@@ -555,12 +590,12 @@ class SpectrumCalibrator:
             raise ValueError("raw_spectrum_adu must be below saturation_adu")
 
         raw64 = np.asarray(raw, dtype=np.float64)
-        frame_offset = float(np.median(raw64 - self._reference.master_adu))
-        work = raw64 - self._dark.master_adu - frame_offset
+        work = raw64 - self._dark.master_adu
         cleaned_work, details = clean_spectrum(
             work,
-            self._reference.variance_adu2,
+            self._dark.variance_adu2,
             self._dark.particle_calibration,
+            gain_e_per_adu=self._gain_e_per_adu,
             config=self._config,
             return_details=True,
         )
@@ -600,7 +635,7 @@ class SpectrumCalibrator:
             )
         if raw.shape[0] == 0:
             raise ValueError("raw_spectra_adu must contain at least one spectrum")
-        if raw.shape[1] != self._reference.master_adu.size:
+        if raw.shape[1] != self._dark.master_adu.size:
             raise ValueError(
                 "raw_spectra_adu detector columns do not match calibration"
             )

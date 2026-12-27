@@ -42,6 +42,7 @@ from racer_raman import (  # noqa: E402
 from racer_raman import calibration as cal  # noqa: E402
 
 SATURATION = 65535.0
+GAIN = 4.0
 ROWS, COLUMNS, FRAMES = 24, 40, 40
 PEDESTAL = 600.0
 
@@ -942,7 +943,7 @@ def test_an_event_rate_holds_only_for_the_detector_width_it_was_fitted_on() -> N
         _raises(ValueError, calibrate_spectrum_dark, narrow,
                 exposure_ms=1000.0, event_rate=rate)
     _raises(ValueError, SpectrumCalibrator.fit, narrow,
-            _reference_stack()[:, :100], exposure_ms=1000.0,
+            exposure_ms=1000.0, gain_e_per_adu=GAIN,
             particle_events=events, event_rate=rate)
     # a line fitted on a narrower detector is refused on a wider stack as well
     narrow_rate = fit_event_rate(
@@ -983,8 +984,9 @@ def test_particle_events_wider_than_the_spectrum_are_refused_by_name() -> None:
                       exposure_ms=1000.0, particle_events=wide)
     assert "particle_events" in message and "(1 of 2)" in message
     assert str(SPECTRUM_COLUMNS) in message
-    message = _raises(ValueError, SpectrumCalibrator.fit, dark, _reference_stack(),
-                      exposure_ms=1000.0, particle_events=wide)
+    message = _raises(ValueError, SpectrumCalibrator.fit, dark,
+                      exposure_ms=1000.0, gain_e_per_adu=GAIN,
+                      particle_events=wide)
     assert "particle_events" in message
     # an event as wide as the detector is still an event of that detector
     fits = ProjectedEvents(np.full(SPECTRUM_COLUMNS + 2, 50.0),
@@ -994,13 +996,13 @@ def test_particle_events_wider_than_the_spectrum_are_refused_by_name() -> None:
 
 
 def test_the_short_list_warning_names_the_line_that_called_the_package() -> None:
-    dark, reference = _dark_spectrum_stack(12), _reference_stack()
+    dark = _dark_spectrum_stack(12)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         first = inspect.currentframe().f_lineno + 1
         calibrate_spectrum_dark(dark, exposure_ms=1000.0)
         second = inspect.currentframe().f_lineno + 1
-        SpectrumCalibrator.fit(dark, reference, exposure_ms=1000.0)
+        SpectrumCalibrator.fit(dark, exposure_ms=1000.0, gain_e_per_adu=GAIN)
     assert len(caught) == 2
     for item, line in zip(caught, (first, second)):
         assert "image-mode" in str(item.message)
@@ -1035,54 +1037,57 @@ def test_a_script_run_from_the_package_folder_is_still_named() -> None:
     assert done.stdout.split() == ["1", "<string>", "10"], done.stdout
 
 
-def _reference_stack(frames: int = 60, seed: int = 9) -> np.ndarray:
+def _sample_spectra(frames: int = 60, seed: int = 9) -> np.ndarray:
+    """Open-shutter spectra of one sample, with the noise of its light."""
+
     rng = np.random.default_rng(seed)
     columns = np.arange(SPECTRUM_COLUMNS, dtype=float)
     signal = 400.0 + 9000.0 * np.exp(-0.5 * ((columns - 60.0) / 12.0) ** 2)
     return (PEDESTAL_1D + signal[None, :]
             + rng.normal(0.0, 1.0, (frames, SPECTRUM_COLUMNS))
-            * np.sqrt(25.0 + signal[None, :] / 4.0))
+            * np.sqrt(25.0 + signal[None, :] / GAIN))
 
 
 def test_spectrum_calibrator_takes_both_and_matches_the_dark_calibration() -> None:
-    dark, reference = _dark_spectrum_stack(12), _reference_stack()
+    dark = _dark_spectrum_stack(12)
     events, rate = _image_mode_events(), EventRate(0.0, 0.04, 0.001)
     calibrator = SpectrumCalibrator.fit(
-        dark, reference, exposure_ms=1000.0, particle_events=events,
+        dark, exposure_ms=1000.0, gain_e_per_adu=GAIN, particle_events=events,
         event_rate=rate)
     expected = calibrate_spectrum_dark(
         dark, exposure_ms=1000.0, particle_events=events, event_rate=rate)
     assert _same_calibration(calibrator._dark.particle_calibration,
                              expected.particle_calibration)
     measured = SpectrumCalibrator.fit(
-        dark, reference, exposure_ms=1000.0, particle_events=events)
+        dark, exposure_ms=1000.0, gain_e_per_adu=GAIN, particle_events=events)
     assert np.isclose(
         measured._dark.particle_calibration.column_incidence
         / calibrator._dark.particle_calibration.column_incidence,
         (12 / 90) / 0.04, rtol=1e-12)
-    _raises(TypeError, SpectrumCalibrator.fit, dark, reference,
-            exposure_ms=1000.0, particle_events="events")
-    _raises(TypeError, SpectrumCalibrator.fit, dark, reference,
-            exposure_ms=1000.0, particle_events=events, event_rate=(0.0, 0.04))
+    _raises(TypeError, SpectrumCalibrator.fit, dark, exposure_ms=1000.0,
+            gain_e_per_adu=GAIN, particle_events="events")
+    _raises(TypeError, SpectrumCalibrator.fit, dark, exposure_ms=1000.0,
+            gain_e_per_adu=GAIN, particle_events=events, event_rate=(0.0, 0.04))
 
 
 def test_a_large_event_needs_the_image_mode_charges() -> None:
     """The dark stack's own events reach 370 ADU; the planted one is far larger."""
 
-    dark, reference = _dark_spectrum_stack(12), _reference_stack()
-    truth = np.median(reference, axis=0)
+    dark, sample = _dark_spectrum_stack(12), _sample_spectra()
+    truth = np.median(sample, axis=0)
     hit = 150
-    raw = reference[0].copy()
+    raw = sample[0].copy()
     raw[hit] += 6000.0
     raw[hit + 1] += 2500.0
-    noise = float(np.sqrt(np.var(reference[:, hit])))
+    noise = float(np.sqrt(np.var(sample[:, hit])))
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        sparse = SpectrumCalibrator.fit(dark, reference[1:], exposure_ms=1000.0)
+        sparse = SpectrumCalibrator.fit(
+            dark, exposure_ms=1000.0, gain_e_per_adu=GAIN)
     assert sparse._dark.particle_calibration.charge_samples_adu.max() < 400.0
     matched = SpectrumCalibrator.fit(
-        dark, reference[1:], exposure_ms=1000.0,
+        dark, exposure_ms=1000.0, gain_e_per_adu=GAIN,
         particle_events=_image_mode_events())
 
     left_sparse = sparse.correct(raw)[hit:hit + 2] - truth[hit:hit + 2]

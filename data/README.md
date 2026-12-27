@@ -20,8 +20,8 @@ DataFrame indexed by experiment, exposure time, frame, and row.
 - `spectrum/closed_shutter_1000ms_fvb.zarr` contains 1,000 measured dark
   spectra.
 - `spectrum/open_shutter_polystyrene_1000ms_fvb.zarr` contains 1,000 measured
-  open-shutter polystyrene spectra. Frame 42 is the held-out measurement and has
-  a natural event at detector columns 463–464.
+  open-shutter polystyrene spectra. Frame 42 has a natural event at detector
+  columns 463–464.
 
 Both stores contain raw `int32` ADU in `signal` with dimensions `(repeat,
 detector_x)` and preserve global detector columns 0–1999. `read_spectrum_zarr`

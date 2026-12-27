@@ -313,7 +313,7 @@ def _nearly_saturated_adu(saturation_adu: float) -> float:
     return saturation_adu * 60000.0 / 65535.0
 
 
-def _warn_caller(message: str) -> None:
+def _warn_caller(message: str, category: type[Warning] = UserWarning) -> None:
     """Warn at the line outside this package that led here.
 
     The public functions call one another, so a fixed stack level would name
@@ -323,9 +323,10 @@ def _warn_caller(message: str) -> None:
     package = os.path.dirname(os.path.abspath(__file__))
     level = 2
     frame = sys._getframe(1)
-    while (
-        frame is not None
-        and os.path.dirname(os.path.abspath(frame.f_code.co_filename)) == package
+    while frame is not None and (
+        os.path.dirname(os.path.abspath(frame.f_code.co_filename)) == package
+        # the __init__ of a dataclass is generated and has no file
+        or frame.f_globals.get("__package__") == __package__
     ):
         frame = frame.f_back
         level += 1
@@ -333,7 +334,7 @@ def _warn_caller(message: str) -> None:
         # Every caller sits in the package folder, as a script run from there
         # does.  Name the outermost line rather than a level past the stack.
         level -= 1
-    warnings.warn(message, UserWarning, stacklevel=level)
+    warnings.warn(message, category, stacklevel=level)
 
 
 def _positive_integer(name: str, value: int) -> int:
@@ -1402,8 +1403,8 @@ _MAD_TO_SIGMA = 1.4826
 # seed threshold as a particle event of one or two columns.  On pure noise
 # that began below 300 frames and was a few events per frame at 30.
 _RELIABLE_PILOT_FRAMES = 300
-# RACER-1D takes the noise of a spectrum from differences of successive
-# reference spectra.  With few of them the noise of a column scatters widely.
+# The noise measured between successive reference spectra: with few of them it
+# scatters widely from column to column.
 _RELIABLE_REFERENCE_SPECTRA = 50
 
 
@@ -1994,7 +1995,11 @@ def calibrate_spectrum_reference(
     temporal_iterations: int = 2,
     minimum_sigma_adu: float = 0.5,
 ) -> TemporalStatistics:
-    """Measure an independent open-reference stack with dark fallbacks.
+    """Measure the noise of a spectrum in open-shutter spectra of a sample.
+
+    ``SpectrumCalibrator`` calculates the noise and does not need this.  It
+    serves to check the detector gain: at each column, the calculated noise
+    should agree with the one measured here.
 
     The variance is that of one spectrum, from differences of successive
     spectra, and never below the dark variance.  The stack therefore holds
@@ -2015,8 +2020,7 @@ def calibrate_spectrum_reference(
     if n_spectra < _RELIABLE_REFERENCE_SPECTRA:
         _warn_caller(
             f"the noise of a spectrum rests on {n_spectra} reference spectra; "
-            f"below {_RELIABLE_REFERENCE_SPECTRA} it is uncertain, and "
-            "particle events can be missed or signal removed. About 100 "
+            f"below {_RELIABLE_REFERENCE_SPECTRA} it is uncertain. About 100 "
             "single spectra in the order they were recorded are enough"
         )
     return TemporalStatistics(

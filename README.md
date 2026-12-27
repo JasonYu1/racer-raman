@@ -27,8 +27,8 @@ from racer_raman import ImageCalibrator, SpectrumCalibrator
 
 ## Workflow
 
-1. Supply matching closed-shutter and open-shutter calibration acquisitions.
-2. Fit an image or spectrum calibrator.
+1. Record closed-shutter acquisitions and, for RACER-2D, open-shutter acquisitions of the sample.
+2. Fit an image or spectrum calibrator, with the gain of your detector.
 3. Pass it one or more raw measurements.
 4. Receive corrected output when an event is detected, or an unchanged copy when no correction is needed.
 
@@ -60,12 +60,23 @@ calibrator = ImageCalibrator.fit(
 - **Lit rows and row profile.** With a series, the lit rows come from the longest exposure, and so does the row profile of a column that holds little light at the exposure in use. `fit` warns when the images show no clearly lit rows. The first and last detector rows never count as lit, so `info.extracted_spectrum_adu` lacks their light where the lit rows reach the edge of the image.
 - **Particle events.** RACER-2D leaves an event uncorrected if it covers more pixels than the largest event in the closed-shutter images. These should therefore hold at least a hundred events, which took about 400 images in the paper; `fit` warns when there are fewer. A series pools the events of all its closed-shutter images. Where it includes the exposure in use, give the same closed-shutter stack in both places, as above, so that no event counts twice.
 - **White light.** The paper located the lit rows with a white-light source. To do this, subtract its average image at a shorter exposure from the one at a longer exposure, pass the difference to `locate_trace`, and pass the result to `fit` as `trace_center_rows`. With the images of the paper, this gives the paper's rows to within two rows.
+- **Gain.** `fit` takes 0.7 electrons per ADU, the gain of the camera of the paper, unless you pass `gain_e_per_adu`.
 
 A stack may be a NumPy array, a DataFrame from `read_image_zarr`, or a Zarr or HDF5 dataset. Closed-shutter datasets are read a few images at a time.
 
-## Reference spectra for RACER-1D
+## Calibrating RACER-1D
 
-The open-shutter reference gives the noise of a spectrum, from the difference between each spectrum and the next. Give single spectra, not averages, in the order they were recorded. About 100 are enough; `fit` warns below 50. A closed-shutter stack is no substitute: it lacks the noise of the sample's light, and ordinary noise is then corrected as if it were an event.
+RACER-1D needs closed-shutter data and the gain of the detector, but no open-shutter spectra:
+
+```python
+from racer_raman import SpectrumCalibrator
+
+calibrator = SpectrumCalibrator.fit(dark_1s, exposure_ms=1000, gain_e_per_adu=0.7)
+```
+
+- **Closed-shutter spectra.** Recorded at the exposure in use, they give the dark level of each column and its noise without light. About ten are enough for that. They hold too few particle events, so give `particle_events` and `event_rate` as well, as in the next section.
+- **Noise.** The shot noise of the light in each column follows from its brightness in the spectrum and the gain, and is added to the noise without light. The correction runs twice, the second time with the noise calculated from the corrected spectrum, so that the charge of an event does not count as light.
+- **Gain.** Without `gain_e_per_adu`, `fit` takes 0.7 electrons per ADU, the gain of the camera of the paper, and warns.
 
 ## Particle events for RACER-1D
 
@@ -80,7 +91,7 @@ events = project_image_events(image_dark_frames_a, image_dark_frames_b)
 rate = fit_event_rate({200: dark_200ms, 1000: dark_1s, 5000: dark_5s})
 
 calibrator = SpectrumCalibrator.fit(
-    dark_1s, reference_1s, exposure_ms=1000,
+    dark_1s, exposure_ms=1000, gain_e_per_adu=0.7,
     particle_events=events, event_rate=rate,
 )
 ```
@@ -93,11 +104,30 @@ calibrator = SpectrumCalibrator.fit(
 
 Without `particle_events`, `fit` builds the charge list from the events in the row-summed dark stack alone, and warns. That list is short, so a large event is only partly removed.
 
+## Corrected and reported columns
+
+`correct(..., return_info=True)` also returns `info.corrected_mask`, the pixels or columns whose value changed. For row-summed spectra the paper also reports columns that are likely part of an event but are left as measured. `clean_spectrum` returns these, and the bright bands, where the masked-baseline branch decides:
+
+```python
+from racer_raman import calibrate_spectrum_dark, clean_spectrum
+
+dark = calibrate_spectrum_dark(
+    dark_1s, exposure_ms=1000, particle_events=events, event_rate=rate
+)
+corrected, details = clean_spectrum(
+    raw - dark.master_adu, dark.variance_adu2, dark.particle_calibration,
+    gain_e_per_adu=0.7, return_details=True,
+)
+reported, bright_bands = details["mask"], details["band_mask"]
+```
+
+`corrected` has the dark level subtracted.
+
 ## Uncertainty
 
-`correct(..., return_info=True)` also returns `info.variance_adu2`, one value per detector column in ADU squared.
+`info.variance_adu2` holds one value per detector column, in ADU squared.
 
-- **RACER-1D**: the measurement variance plus the uncertainty of the particle charge in that column. That uncertainty is never taken smaller than what remains of the excess once the estimated charge is removed. The variance takes no credit for the averaging with neighbouring columns that a corrected value receives. It is not raised where the correction saw no event, and it is `nan` on bright bands, where the correction decides by a threshold and has no probability to build a variance from.
+- **RACER-1D**: the noise variance of the measurement plus the uncertainty of the particle charge in that column. That uncertainty is never taken smaller than what remains of the excess once the estimated charge is removed. The variance takes no credit for the averaging with neighbouring columns that a corrected value receives. It is not raised where the correction saw no event, and it is `nan` on bright bands, where the correction decides by a threshold and has no probability to build a variance from.
 - **RACER-2D**: the variance of `info.extracted_spectrum_adu`, the profile-weighted estimate of the optical signal in each column. It grows as pixels are excluded as particle charge. It is conditional on those decisions and carries no term for a wrong one. It is infinite where the correction abstained, and there the extracted spectrum is not corrected.
 
 ## Examples

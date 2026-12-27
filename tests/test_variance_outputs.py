@@ -5,7 +5,7 @@ nothing beyond the package's own dependencies; the ``test_`` names also let
 pytest collect it if that is ever added.
 
 Row-summed spectra.  Off bright bands the variance of a returned value is the
-measurement variance V plus the uncertainty of the particle charge in that
+noise variance V plus the uncertainty of the particle charge in that
 column.  With event probability q, charge of mean m and variance v given an
 event, and an amount e subtracted, that is
 
@@ -275,10 +275,11 @@ def test_reporting_a_variance_does_not_change_the_corrected_spectrum() -> None:
 # --- the calibrator a user calls -------------------------------------------
 SPECTRUM_COLUMNS = 240
 PEDESTAL_1D = 500.0
+GAIN = 4.0
 
 
 def _spectrum_stacks() -> tuple[np.ndarray, np.ndarray]:
-    """A dark stack with particle events and a reference stack with one
+    """A dark stack with particle events and spectra of a sample with one
     bright band on a flat level."""
 
     rng = np.random.default_rng(404)
@@ -290,28 +291,27 @@ def _spectrum_stacks() -> tuple[np.ndarray, np.ndarray]:
         dark[frame, column:column + width] += 150.0 + 90.0 * index
     columns = np.arange(SPECTRUM_COLUMNS, dtype=float)
     signal = 400.0 + 9000.0 * np.exp(-0.5 * ((columns - 60.0) / 12.0) ** 2)
-    reference = (PEDESTAL_1D + signal[None, :]
-                 + rng.normal(0.0, 1.0, (60, SPECTRUM_COLUMNS))
-                 * np.sqrt(25.0 + signal[None, :] / 4.0))
-    return dark, reference
+    sample = (PEDESTAL_1D + signal[None, :]
+              + rng.normal(0.0, 1.0, (60, SPECTRUM_COLUMNS))
+              * np.sqrt(25.0 + signal[None, :] / GAIN))
+    return dark, sample
 
 
 def test_spectrum_calibrator_reports_the_variance_of_its_correction() -> None:
-    dark, reference = _spectrum_stacks()
-    calibrator = SpectrumCalibrator.fit(dark, reference[1:], exposure_ms=1000.0)
-    raw = reference[0].copy()
+    dark, sample = _spectrum_stacks()
+    calibrator = SpectrumCalibrator.fit(
+        dark, exposure_ms=1000.0, gain_e_per_adu=GAIN)
+    raw = sample[0].copy()
     hit = 150
     raw[hit:hit + 2] += 1200.0
     corrected, info = calibrator.correct(raw, return_info=True)
     assert info.corrected_mask[hit] and corrected[hit] < raw[hit] - 800.0
 
     # the same call through the documented lower-level function
-    work = (raw - calibrator._dark.master_adu
-            - float(np.median(raw - calibrator._reference.master_adu)))
     _, details = clean_spectrum(
-        work, calibrator._reference.variance_adu2,
-        calibrator._dark.particle_calibration, config=calibrator._config,
-        return_details=True)
+        raw - calibrator._dark.master_adu, calibrator._dark.variance_adu2,
+        calibrator._dark.particle_calibration, gain_e_per_adu=GAIN,
+        config=calibrator._config, return_details=True)
     band = np.asarray(details["band_mask"], dtype=bool)
     assert np.count_nonzero(band) >= 10 and not band[hit]
     assert info.variance_adu2.shape == (SPECTRUM_COLUMNS,)
@@ -319,14 +319,14 @@ def test_spectrum_calibrator_reports_the_variance_of_its_correction() -> None:
                           equal_nan=True)
     assert np.array_equal(np.isnan(info.variance_adu2), band)
     assert info.extracted_spectrum_adu is None
-    measured = np.asarray(calibrator._reference.variance_adu2)
-    assert info.variance_adu2[hit] > measured[hit]
+    noise = np.asarray(details["noise_variance_adu2"])
+    assert info.variance_adu2[hit] > noise[hit]
     quiet = ~band & ~info.corrected_mask
-    assert np.count_nonzero(info.variance_adu2[quiet] == measured[quiet]) \
+    assert np.count_nonzero(info.variance_adu2[quiet] == noise[quiet]) \
         > np.count_nonzero(quiet) // 2
 
     # and through the batch call
-    _, infos = calibrator.correct_many(np.stack([reference[0], raw]),
+    _, infos = calibrator.correct_many(np.stack([sample[0], raw]),
                                        return_info=True)
     assert np.array_equal(infos[1].variance_adu2, info.variance_adu2,
                           equal_nan=True)
