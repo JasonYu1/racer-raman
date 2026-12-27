@@ -4,7 +4,7 @@ The event-pixel catalogue is left truncated: a pixel only enters it when its
 residual clears the growth threshold, so the smallest charges are missing in
 a pixel-dependent way.  Fitting the raw charges therefore biases every scale.
 These helpers fit the underlying positive charge distribution conditioned on
-that per-pixel threshold, which is what Algorithm S1a step 6 specifies.  The
+that per-pixel threshold, as Stage 3 of Algorithm S1 of the article does.  The
 result stays a finite mixture of exponentials, so the Gaussian convolution in
 the inference step remains analytic.
 """
@@ -70,7 +70,7 @@ def charge_prior_loglikelihood(
     """Per-pixel log likelihood of the threshold-conditioned density.
 
     This is ``log f(c) - log S(T)`` with ``f`` the mixture density and ``S``
-    its survival function, i.e. the denominator of Algorithm S1a step 6.
+    its survival function.
     """
 
     charge, threshold = _validated_observations(charge_adu, threshold_adu)
@@ -192,8 +192,7 @@ def select_charge_prior(
     per-pixel log likelihood on the inner-validation partition.  The selected
     count is the smallest ``K >= 2`` whose gain from adding one more component
     falls below ``minimum_validation_gain``, and otherwise the best-scoring
-    count.  The returned mixture is refitted on every pixel at that count, as
-    Algorithm S1a step 6 specifies.
+    count.  The returned mixture is refitted on every pixel at that count.
     """
 
     charge, threshold = _validated_observations(charge_adu, threshold_adu)

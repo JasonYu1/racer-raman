@@ -21,6 +21,7 @@ from .image import (
     build_image_model,
     clean_image,
 )
+from .optical_profile import locate_trace
 from .spectrum import (
     BayesianSpectrumConfig,
     HybridSpectrumConfig,
@@ -58,6 +59,7 @@ __all__ = [
     "estimate_temporal_statistics",
     "fit_event_rate",
     "fit_instrument_background",
+    "locate_trace",
     "project_image_events",
     "read_image_zarr",
     "read_spectrum_zarr",

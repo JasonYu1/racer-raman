@@ -28,15 +28,44 @@ from racer_raman import ImageCalibrator, SpectrumCalibrator
 ## Workflow
 
 1. Supply matching closed-shutter and open-shutter calibration acquisitions.
-   For images, frames at two or more exposures are optional: pass them as
-   `exposure_series={exposure_ms: (closed_shutter, open_shutter)}`. RACER-2D
-   then also measures the light level that does not grow with exposure time.
-   With one exposure, that level is taken as zero.
 2. Fit an image or spectrum calibrator.
 3. Pass it one or more raw measurements.
 4. Receive corrected output when an event is detected, or an unchanged copy when no correction is needed.
 
 Calibration and measurement data must use the same exposure, detector readout, binning, gain, and region of interest.
+
+## Calibrating RACER-2D
+
+Closed- and open-shutter images at the exposure in use are enough. Images of the same sample at two or more exposures, as in the paper, give a better calibration:
+
+```python
+from racer_raman import ImageCalibrator
+
+# one exposure
+calibrator = ImageCalibrator.fit(dark_1s, sample_1s)
+
+# several, keyed by exposure in milliseconds: (closed shutter, open shutter)
+calibrator = ImageCalibrator.fit(
+    dark_1s, sample_1s,
+    exposure_series={
+        100: (dark_100ms, sample_100ms),
+        1000: (dark_1s, sample_1s),
+        5000: (dark_5s, sample_5s),
+    },
+)
+```
+
+- **Light collected during the readout.** If light reaches the detector while it is read out, every row collects some as it passes the lit rows. This light does not grow with the exposure time, and at short exposures it can exceed the signal. A series measures it in every pixel. With one exposure it is estimated from the open-shutter images, which is rougher. This hardly matters for the corrected image, but it does for the extracted spectrum (`info.extracted_spectrum_adu`). For the samples of the paper, its sum over all columns lies within 15% of the sum from a series at 2 s and longer, within about a third at 0.2 to 1 s, and at up to twice that sum at 0.1 s. Weakly lit columns can be off by more, by up to about half at 2 s, so use a series to compare the heights of bands. The estimate also needs about 50 rows, after any binning, from the first lit row to the end of the image that is read last; for a smaller detector region, give a series. `fit` warns when it sees such light but cannot tell it from the signal.
+- **Saturated bands.** A pixel that is nearly saturated at one exposure of a series is fitted from the others. Give at least two exposures at which the strongest band is not saturated; `fit` warns otherwise.
+- **Lit rows and row profile.** With a series, the lit rows come from the longest exposure, and so does the row profile of a column that holds little light at the exposure in use. `fit` warns when the images show no clearly lit rows. The first and last detector rows never count as lit, so `info.extracted_spectrum_adu` lacks their light where the lit rows reach the edge of the image.
+- **Particle events.** RACER-2D leaves an event uncorrected if it covers more pixels than the largest event in the closed-shutter images. These should therefore hold at least a hundred events, which took about 400 images in the paper; `fit` warns when there are fewer. A series pools the events of all its closed-shutter images. Where it includes the exposure in use, give the same closed-shutter stack in both places, as above, so that no event counts twice.
+- **White light.** The paper located the lit rows with a white-light source. To do this, subtract its average image at a shorter exposure from the one at a longer exposure, pass the difference to `locate_trace`, and pass the result to `fit` as `trace_center_rows`. With the images of the paper, this gives the paper's rows to within two rows.
+
+A stack may be a NumPy array, a DataFrame from `read_image_zarr`, or a Zarr or HDF5 dataset. Closed-shutter datasets are read a few images at a time.
+
+## Reference spectra for RACER-1D
+
+The open-shutter reference gives the noise of a spectrum, from the difference between each spectrum and the next. Give single spectra, not averages, in the order they were recorded. About 100 are enough; `fit` warns below 50. A closed-shutter stack is no substitute: it lacks the noise of the sample's light, and ordinary noise is then corrected as if it were an event.
 
 ## Particle events for RACER-1D
 

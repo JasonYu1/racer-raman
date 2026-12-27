@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,6 +15,18 @@ from scipy.optimize import nnls
 
 from .charge_prior import select_charge_prior
 from .image import ImageModel, ParticlePrior, build_image_model
+from .optical_profile import (
+    column_level,
+    estimate_readout_light,
+    light_outside_trace,
+    locate_trace,
+    measured_profile,
+    own_profile_weight,
+    readout_light_suspected,
+    rises_above_noise,
+    trace_rows,
+    usual_half_width,
+)
 from .spectrum import SpectrumCalibration, build_spectrum_calibration
 
 __all__ = [
@@ -28,8 +40,17 @@ __all__ = [
     "calibrate_spectrum_reference",
     "estimate_temporal_statistics",
     "fit_event_rate",
+    "fit_instrument_background",
     "project_image_events",
 ]
+
+# Image frames are read this many at a time: 50 MB each for a detector of
+# 256 rows and 2,000 columns, in double precision.
+_IMAGE_FRAME_BATCH = 12
+
+# With this many dark events, one new event in a hundred is larger than all of
+# them.
+_RELIABLE_DARK_EVENTS = 100
 
 
 @dataclass(frozen=True)
@@ -41,12 +62,14 @@ class ImageCalibration:
     dark_master_adu: np.ndarray
     dark_variance_adu2: np.ndarray
     dark_frame_offsets_adu: np.ndarray
-    # b_x of Algorithm S1a step 10: the off-trace diffuse photo level, one
-    # value per column. A calibrated output in its own right, and distinct
-    # from background_adu, which is D + B^inst.
+    # The light outside the trace, one value per column. Distinct from
+    # background_adu, which is the dark image plus the instrumental background.
     diffuse_photo_adu: np.ndarray
+    # Events found in all closed-shutter frames given.
     n_dark_events: int
     n_dark_event_pixels: int
+    # The detector row at the center of the lit rows, one value per column.
+    trace_center_rows: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         background = np.array(self.background_adu, dtype=np.float64, copy=True)
@@ -76,6 +99,12 @@ class ImageCalibration:
         )
         if event_pixels < event_count:
             raise ValueError("n_dark_event_pixels cannot be smaller than n_dark_events")
+        if self.trace_center_rows is not None:
+            center = np.array(self.trace_center_rows, dtype=np.intp, copy=True)
+            if center.shape != (background.shape[1],):
+                raise ValueError("trace_center_rows must have one row per column")
+            center.setflags(write=False)
+            object.__setattr__(self, "trace_center_rows", center)
         for array in (background, master, variance, offsets):
             array.setflags(write=False)
         object.__setattr__(self, "background_adu", background)
@@ -277,6 +306,13 @@ def _positive_float(name: str, value: float) -> float:
     return result
 
 
+def _nearly_saturated_adu(saturation_adu: float) -> float:
+    """Level from which a pixel counts as nearly saturated."""
+
+    # 60,000 ADU for the 16-bit camera of the article
+    return saturation_adu * 60000.0 / 65535.0
+
+
 def _warn_caller(message: str) -> None:
     """Warn at the line outside this package that led here.
 
@@ -319,15 +355,38 @@ def _nonnegative_integer(name: str, value: int) -> int:
 
 
 def _validated_image_stack(name: str, stack_adu: np.ndarray) -> np.ndarray:
-    raw = np.asarray(stack_adu)
-    if raw.ndim != 3 or raw.shape[0] < 3 or min(raw.shape[1:]) < 1:
+    return _read_images(name, _image_frames(name, stack_adu), slice(None))
+
+
+def _image_frames(name: str, stack_adu: Any) -> Any:
+    """A stack of images, checked but not read.
+
+    It may be an array or anything indexed the same way, such as a Zarr or
+    HDF5 dataset, so that a long stack is never held in memory whole.
+    """
+
+    if not hasattr(stack_adu, "shape") or not hasattr(stack_adu, "dtype"):
+        stack_adu = np.asarray(stack_adu)
+    shape = tuple(stack_adu.shape)
+    if len(shape) != 3 or shape[0] < 3 or min(shape[1:]) < 1:
         raise ValueError(
             f"{name} must have shape "
             "(at least three frames, detector rows, detector columns)"
         )
-    if raw.dtype.kind not in "uif":
+    if np.dtype(stack_adu.dtype).kind not in "uif":
         raise ValueError(f"{name} must contain numeric detector values")
-    data = np.asarray(raw, dtype=np.float64)
+    return stack_adu
+
+
+def _read_images(name: str, frames: Any, index: slice | np.ndarray) -> np.ndarray:
+    """Some frames of a stack, in double precision."""
+
+    if isinstance(index, slice):
+        data = np.asarray(frames[index], dtype=np.float64)
+    else:
+        data = np.stack(
+            [np.asarray(frames[int(frame)], dtype=np.float64) for frame in index]
+        )
     if np.any(~np.isfinite(data)):
         raise ValueError(f"{name} must contain finite detector values")
     return data
@@ -358,75 +417,9 @@ def _grid_offsets(
     return np.median(thinned, axis=(1, 2))
 
 
-def _image_dark_statistics(
-    dark_frames_adu: np.ndarray,
-    *,
-    mad_to_sigma: float,
-    pilot_frames: int,
-    offset_stride: int,
-    variance_clip_sigma: float,
-    minimum_sigma_adu: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Master dark, detector variance, frame offsets, residuals and scale.
-
-    Implements Algorithm S1a steps 1.1-1.9 of the supplement.  The pilot
-    frames supply the master dark and the per-pixel scale; the full stack
-    supplies the variance and the event catalogue.  Everything is in ADU.
-    """
-
-    n_frames = int(dark_frames_adu.shape[0])
-    pilot_index = _evenly_spaced_indices(n_frames, pilot_frames)
-    pilot = dark_frames_adu[pilot_index]
-
-    # S1a.1-1.3  preliminary dark, pilot offsets on the thinned grid, master.
-    reference = np.median(pilot, axis=0)
-    pilot_offsets = _grid_offsets(pilot, reference, stride=offset_stride)
-    pilot = pilot - pilot_offsets[:, None, None]
-    master = np.median(pilot, axis=0)
-
-    # S1a.4  per-pixel scale from the pilot residuals, inner median removed.
-    pilot_residual = pilot - master[None, :, :]
-    centre = np.median(pilot_residual, axis=0, keepdims=True)
-    sigma = mad_to_sigma * np.median(np.abs(pilot_residual - centre), axis=0)
-
-    # S1a.5  scale floor, used here and by every event threshold.
-    finite_sigma = sigma[np.isfinite(sigma) & (sigma > 0)]
-    if finite_sigma.size == 0:
-        raise ValueError("dark frames do not contain measurable temporal variance")
-    scale = np.maximum(
-        sigma,
-        max(float(np.median(finite_sigma)), float(minimum_sigma_adu)),
-    )
-
-    # S1a.6  re-estimate every frame's offset against the master.
-    offsets = _grid_offsets(dark_frames_adu, master, stride=offset_stride)
-    residual = dark_frames_adu - offsets[:, None, None] - master[None, :, :]
-
-    # S1a.7  clipped mean of the squared residuals; the scale squared where
-    # the clip retains at most one frame.
-    inlier = np.abs(residual) < variance_clip_sigma * scale[None, :, :]
-    retained = np.count_nonzero(inlier, axis=0)
-    variance = np.divide(
-        np.sum(np.where(inlier, np.square(residual), 0.0), axis=0),
-        retained,
-        out=np.square(scale),
-        where=retained > 1,
-    )
-
-    # S1a.8  remove the known inflation from the finite-pilot median.
-    variance = variance / (1.0 + np.pi / (2.0 * pilot_index.size))
-
-    # S1a.9  floor at the global median of the finite positive variance.
-    positive = variance[np.isfinite(variance) & (variance > 0)]
-    if positive.size == 0:
-        raise ValueError("dark frames do not contain measurable temporal variance")
-    variance = np.maximum(variance, float(np.median(positive)))
-    return master, variance, offsets, residual, scale
-
-
 @dataclass(frozen=True)
 class _DarkEvents:
-    """Per-pixel event catalogue from the closed-shutter stack.
+    """Per-pixel event catalogue from one closed-shutter stack.
 
     Every field except ``size`` is one entry per event pixel; ``size`` is one
     entry per connected component.
@@ -440,69 +433,287 @@ class _DarkEvents:
     size: np.ndarray
 
 
-def _image_dark_events(
-    dark_frames_adu: np.ndarray,
+@dataclass(frozen=True)
+class _DarkSettings:
+    """How the dark image, the detector noise and the events are measured."""
+
+    mad_to_sigma: float
+    pilot_frames: int
+    offset_stride: int
+    variance_clip_sigma: float
+    minimum_sigma_adu: float
+    saturation_adu: float
+    seed_sigma: float
+    growth_sigma: float
+    ceiling_adu: float
+
+
+@dataclass(frozen=True)
+class _DarkStack:
+    """What one closed-shutter image stack gives."""
+
+    n_frames: int
+    master_adu: np.ndarray
+    scale_adu: np.ndarray
+    variance_adu2: np.ndarray
+    offsets_adu: np.ndarray
+    events: _DarkEvents
+
+
+def _master_dark(
+    name: str,
+    frames_adu: Any,
+    *,
+    pilot_frames: int,
+    offset_stride: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Median of offset-corrected pilot frames, and those frames."""
+
+    index = _evenly_spaced_indices(int(frames_adu.shape[0]), pilot_frames)
+    pilot = _read_images(name, frames_adu, index)
+    offsets = _grid_offsets(pilot, np.median(pilot, axis=0), stride=offset_stride)
+    pilot = pilot - offsets[:, None, None]
+    return np.median(pilot, axis=0), pilot
+
+
+def _measure_dark_stack(
+    name: str,
+    frames_adu: Any,
+    settings: _DarkSettings,
+) -> _DarkStack:
+    """Dark image, detector noise and particle events of one stack, in ADU.
+
+    Stage 2 of Algorithm S1 and the events of Stage 3.  Evenly spaced pilot
+    frames give the dark image and a robust noise scale per pixel.  Every
+    frame then contributes to the variance and is searched for events.  The
+    frames are read a few at a time.
+    """
+
+    n_frames = int(frames_adu.shape[0])
+    master, pilot = _master_dark(
+        name,
+        frames_adu,
+        pilot_frames=settings.pilot_frames,
+        offset_stride=settings.offset_stride,
+    )
+    n_pilot = int(pilot.shape[0])
+    residual = pilot - master[None, :, :]
+    centre = np.median(residual, axis=0, keepdims=True)
+    sigma = settings.mad_to_sigma * np.median(np.abs(residual - centre), axis=0)
+    del pilot, residual
+    measured = sigma[np.isfinite(sigma) & (sigma > 0)]
+    if measured.size == 0:
+        raise ValueError("dark frames do not contain measurable temporal variance")
+    # The floor keeps a pixel whose few pilot values happen to agree from
+    # calling ordinary noise an event.
+    scale = np.maximum(
+        sigma,
+        max(float(np.median(measured)), float(settings.minimum_sigma_adu)),
+    )
+
+    offsets = np.empty(n_frames, dtype=np.float64)
+    square_sum = np.zeros(master.shape, dtype=np.float64)
+    retained = np.zeros(master.shape, dtype=np.int64)
+    catalogue: list[tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]] = []
+    for start in range(0, n_frames, _IMAGE_FRAME_BATCH):
+        batch = _read_images(
+            name, frames_adu, slice(start, min(start + _IMAGE_FRAME_BATCH, n_frames))
+        )
+        batch_offsets = _grid_offsets(batch, master, stride=settings.offset_stride)
+        offsets[start : start + batch.shape[0]] = batch_offsets
+        for position, frame in enumerate(batch):
+            residual = frame - batch_offsets[position] - master
+            inlier = np.abs(residual) < settings.variance_clip_sigma * scale
+            retained += inlier
+            square_sum += np.where(inlier, np.square(residual), 0.0)
+            catalogue.extend(
+                (*event, start + position)
+                for event in _frame_events(frame, residual, scale, settings)
+            )
+
+    # A pixel whose clip keeps at most one frame falls back to its scale.
+    variance = np.divide(
+        square_sum,
+        retained,
+        out=np.square(scale),
+        where=retained > 1,
+    )
+    # The dark image is a median of few frames; its own noise is in every
+    # residual and is taken out again.
+    variance = variance / (1.0 + np.pi / (2.0 * n_pilot))
+    positive = variance[np.isfinite(variance) & (variance > 0)]
+    if positive.size == 0:
+        raise ValueError("dark frames do not contain measurable temporal variance")
+    variance = np.maximum(variance, float(np.median(positive)))
+    return _DarkStack(
+        n_frames=n_frames,
+        master_adu=master,
+        scale_adu=scale,
+        variance_adu2=variance,
+        offsets_adu=offsets,
+        events=_event_catalogue(catalogue),
+    )
+
+
+def _frame_events(
+    frame_adu: np.ndarray,
     residual_adu: np.ndarray,
     scale_adu: np.ndarray,
-    *,
-    saturation_adu: float,
-    seed_sigma: float,
-    growth_sigma: float,
-    ceiling_adu: float,
+    settings: _DarkSettings,
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, bool]]:
+    """Charges, z-scores and rows of each event in one dark frame.
+
+    An event is a connected group of pixels above the growth threshold that
+    holds at least one pixel above the seed threshold.
+    """
+
+    zscore = residual_adu / scale_adu
+    zscore[frame_adu >= settings.saturation_adu] = -np.inf
+    seed = zscore >= settings.seed_sigma
+    if not np.any(seed):
+        return []
+    labels, _ = ndi.label(
+        zscore >= settings.growth_sigma, np.ones((3, 3), dtype=bool)
+    )
+    boxes = ndi.find_objects(labels)
+    events = []
+    for label in np.unique(labels[seed]):
+        box = boxes[int(label) - 1]
+        rows, columns = np.nonzero(labels[box] == label)
+        rows = rows + box[0].start
+        columns = columns + box[1].start
+        # The charge of an event that reached the end of the converter's
+        # range is a lower bound, not a measurement.
+        at_ceiling = bool(np.max(frame_adu[rows, columns]) >= settings.ceiling_adu)
+        events.append(
+            (residual_adu[rows, columns], zscore[rows, columns], rows, at_ceiling)
+        )
+    return events
+
+
+def _event_catalogue(
+    events: list[tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]],
 ) -> _DarkEvents:
-    # Algorithm S1a steps 1.10-1.11: the thresholds use the floored per-pixel
-    # scale of step 1.5, not the square root of the clipped variance.
-    zscore = residual_adu / scale_adu[None, :, :]
-    zscore[dark_frames_adu >= saturation_adu] = -np.inf
-    event_charges: list[float] = []
-    event_zscores: list[float] = []
-    event_rows: list[int] = []
-    event_frames: list[int] = []
-    event_at_ceiling: list[bool] = []
-    event_sizes: list[int] = []
-    connectivity = np.ones((3, 3), dtype=bool)
-    for frame in range(dark_frames_adu.shape[0]):
-        labels, _ = ndi.label(zscore[frame] >= growth_sigma, connectivity)
-        seed_labels = np.unique(labels[zscore[frame] >= seed_sigma])
-        for label in seed_labels:
-            if label == 0:
-                continue
-            component = labels == label
-            rows, _ = np.nonzero(component)
-            charges = residual_adu[frame, component]
-            # Step 6 drops an event whose peak reached the ADC ceiling: its
-            # charge is a lower bound, not a measurement.
-            at_ceiling = bool(
-                np.max(dark_frames_adu[frame][component]) >= ceiling_adu
-            )
-            event_charges.extend(charges.tolist())
-            event_zscores.extend(zscore[frame][component].tolist())
-            event_rows.extend(rows.tolist())
-            event_frames.extend([frame] * charges.size)
-            event_at_ceiling.extend([at_ceiling] * charges.size)
-            event_sizes.append(int(charges.size))
+    sizes = np.asarray([event[0].size for event in events], dtype=np.int32)
+
+    def joined(part: int) -> np.ndarray:
+        if not events:
+            return np.empty(0, dtype=np.float64)
+        return np.concatenate([event[part] for event in events])
+
     return _DarkEvents(
-        charge_adu=np.asarray(event_charges, dtype=np.float64),
-        zscore=np.asarray(event_zscores, dtype=np.float64),
-        row=np.asarray(event_rows, dtype=np.int32),
-        frame=np.asarray(event_frames, dtype=np.int32),
-        at_ceiling=np.asarray(event_at_ceiling, dtype=bool),
-        size=np.asarray(event_sizes, dtype=np.int32),
+        charge_adu=joined(0).astype(np.float64),
+        zscore=joined(1).astype(np.float64),
+        row=joined(2).astype(np.int32),
+        frame=np.repeat(
+            np.asarray([event[4] for event in events], dtype=np.int32), sizes
+        ),
+        at_ceiling=np.repeat(
+            np.asarray([event[3] for event in events], dtype=bool), sizes
+        ),
+        size=sizes,
     )
 
 
-def _aligned_image_template(
-    stack_adu: np.ndarray,
+def _pooled_particle_prior(
+    stacks: list[_DarkStack],
+    *,
+    row_smoothing_sigma: float,
+    probability_floor: float,
+    probability_cap: float,
+    maximum_components: int,
+    inner_fraction: float,
+    random_seed: int,
+) -> tuple[ParticlePrior, int, int]:
+    """Stage 3 of Algorithm S1: how often events occur, their size and charge.
+
+    The first stack is the one at the exposure in use.  A particle deposits
+    its charge at once, so the charges, the largest event and the spread over
+    the rows come from the events of all stacks together.  How often a pixel
+    is hit grows with the exposure and is measured in the first stack.
+    """
+
+    n_rows, n_columns = stacks[0].master_adu.shape
+    charges, thresholds, inner = [], [], []
+    for stack in stacks:
+        events = stack.events
+        usable = (~events.at_ceiling) & (events.charge_adu > 0.0)
+        charge = events.charge_adu[usable]
+        # The charge a pixel needed to pass the growth threshold: smaller
+        # charges are missing from the catalogue, and the fit allows for it.
+        threshold = np.minimum(
+            3.0 * charge / np.clip(events.zscore[usable], 1e-12, None),
+            charge,
+        )
+        validation_start = int(np.ceil((1.0 - inner_fraction) * stack.n_frames))
+        charges.append(charge)
+        thresholds.append(threshold)
+        inner.append(events.frame[usable] < max(1, validation_start))
+    charge = np.concatenate(charges)
+    inner_fit = np.concatenate(inner)
+    sizes = np.concatenate([stack.events.size for stack in stacks])
+    if sizes.size == 0:
+        raise ValueError("closed-shutter stack contains no detected particle events")
+    if charge.size < 2 * maximum_components:
+        raise ValueError("too few event pixels to fit the charge prior")
+    if not inner_fit.any() or inner_fit.all():
+        inner_fit = np.arange(charge.size) % 5 != 4
+    prior_fit = select_charge_prior(
+        charge,
+        np.concatenate(thresholds),
+        inner_fit,
+        maximum_components=maximum_components,
+        random_seed=random_seed,
+    )
+
+    counts = [
+        np.bincount(stack.events.row, minlength=n_rows).astype(np.float64)
+        for stack in stacks
+    ]
+    row_counts = ndi.gaussian_filter1d(
+        np.sum(counts, axis=0), sigma=row_smoothing_sigma, mode="nearest"
+    )
+    n_frames = sum(stack.n_frames for stack in stacks)
+    row_probability = (row_counts + 0.5) / (n_frames * n_columns + 0.5 * n_rows)
+    if len(stacks) > 1 and counts[0].sum() > 0.0:
+        own_rate = counts[0].sum() / stacks[0].n_frames
+        row_probability *= own_rate / (np.sum(counts) / n_frames)
+    # Without the upper bound a row of hot pixels or a light leak could drive
+    # the prior of a row arbitrarily close to one.
+    row_probability = np.clip(row_probability, probability_floor, probability_cap)
+    prior = ParticlePrior(
+        row_probability=row_probability,
+        amplitude_scales_adu=np.asarray(prior_fit["scales_adu"], dtype=np.float64),
+        amplitude_weights=np.asarray(prior_fit["weights"], dtype=np.float64),
+        maximum_event_pixels=int(np.max(sizes)),
+    )
+    return prior, int(sizes.size), int(sizes.sum())
+
+
+def _average_light(
+    name: str,
+    frames_adu: Any,
     dark_master_adu: np.ndarray,
+    *,
+    maximum_frames: int | None,
+    offset_stride: int,
 ) -> np.ndarray:
-    pilot = np.median(stack_adu, axis=0)
-    offsets = np.median(
-        stack_adu - pilot[None, :, :],
-        axis=(1, 2),
+    """Median open-shutter image less the dark image.
+
+    The frames are first brought to one common offset, which stays in the
+    result because it may be light.
+    """
+
+    n_frames = int(frames_adu.shape[0])
+    index = (
+        slice(None)
+        if maximum_frames is None
+        else _evenly_spaced_indices(n_frames, max(3, maximum_frames))
     )
-    common_offset = float(np.median(offsets))
-    aligned = stack_adu - (offsets - common_offset)[:, None, None]
-    return np.median(aligned, axis=0) - dark_master_adu
+    frames = _read_images(name, frames_adu, index)
+    offsets = _grid_offsets(frames, dark_master_adu, stride=offset_stride)
+    frames = frames - (offsets - np.median(offsets))[:, None, None]
+    return np.median(frames, axis=0) - dark_master_adu
 
 
 def _plain_profile_spectrum(
@@ -545,7 +756,7 @@ def _profile_residual(
     gain: float,
     maximum_frames: int,
 ) -> np.ndarray:
-    """Median fractional profile residual, Algorithm S1a steps 17-18.
+    """Median fractional profile residual, for the refinement in Stage 4.
 
     The inference model carries no term for the optical profile being
     slightly wrong, so a static shape error in P has nowhere to go but the
@@ -596,10 +807,13 @@ def _corrected_profile(
 
 
 def calibrate_image(
-    dark_frames_adu: np.ndarray,
+    dark_frames_adu: Any,
     sample_profile_frames_adu: np.ndarray,
     instrument_background_adu: np.ndarray,
     *,
+    longest_exposure_light_adu: np.ndarray | None = None,
+    other_dark_frames_adu: Sequence[Any] = (),
+    trace_center_rows: np.ndarray | None = None,
     gain_e_per_adu: float = 0.7,
     profile_training_frames: int = 25,
     mad_to_sigma: float = 1.4826,
@@ -610,10 +824,13 @@ def calibrate_image(
     minimum_sigma_adu: float = 0.5,
     event_seed_sigma: float = 8.0,
     event_grow_sigma: float = 3.0,
-    trace_half_width_rows: int = 12,
+    trace_half_width_rows: int = 20,
+    trace_averaging_width_columns: int = 41,
     profile_smoothing_width_columns: int = 9,
     ridge_smoothing_width_columns: int = 101,
     ridge_smoothing_sigma_columns: float = 12.0,
+    minimum_profile_snr: float = 3.0,
+    full_profile_snr: float = 15.0,
     row_smoothing_sigma_rows: float = 6.0,
     minimum_row_probability: float = 1.0e-10,
     maximum_row_probability: float = 0.05,
@@ -622,25 +839,57 @@ def calibrate_image(
     inner_validation_fraction: float = 0.20,
     charge_prior_seed: int = 0,
 ) -> ImageCalibration:
-    """Build a 2-D model from closed-shutter and sample training stacks."""
+    """Build a 2-D model from closed-shutter and sample training stacks.
 
-    dark = _validated_image_stack("dark_frames_adu", dark_frames_adu)
+    ``dark_frames_adu`` and ``sample_profile_frames_adu`` are closed- and
+    open-shutter frames at the exposure in use.
+
+    ``instrument_background_adu`` is the light of each pixel that does not
+    grow with the exposure time, as measured by
+    ``fit_instrument_background``.  Zero everywhere means that it was not
+    measured; the light that falls on the detector during the readout is then
+    estimated from the sample frames.
+
+    ``longest_exposure_light_adu`` is an average image of the same sample at
+    its longest exposure, less the dark image and the instrumental
+    background.  It locates the rows that hold the light and gives columns
+    with little light their row profile.  Without it, both come from the
+    sample frames.
+
+    ``other_dark_frames_adu`` are closed-shutter stacks at other exposures.
+    Their events are pooled with those of ``dark_frames_adu`` for the size
+    and the charge of events.
+
+    ``trace_center_rows`` gives the center of the lit rows in each column, for
+    a caller who has located it otherwise, such as with a white-light source
+    and ``locate_trace``.
+    """
+
+    dark = _image_frames("dark_frames_adu", dark_frames_adu)
     sample = _validated_image_stack(
         "sample_profile_frames_adu",
         sample_profile_frames_adu,
     )
-    if sample.shape[1:] != dark.shape[1:]:
+    shape = tuple(int(size) for size in dark.shape[1:])
+    n_rows, n_columns = shape
+    if sample.shape[1:] != shape:
         raise ValueError("dark and sample-profile images must match")
-    # Algorithm S1a step 8: the instrumental background is a required input.
-    # This calibration performs no exposure-series fit, so it must fail when
-    # no map is supplied rather than silently substituting something else.
-    instrument_background = np.asarray(instrument_background_adu, dtype=np.float64)
-    if instrument_background.shape != dark.shape[1:]:
-        raise ValueError(
-            "instrument_background_adu must be a 2-D map matching the detector"
+    other_dark = [
+        _image_frames("other_dark_frames_adu", frames)
+        for frames in other_dark_frames_adu
+    ]
+    if any(tuple(frames.shape[1:]) != shape for frames in other_dark):
+        raise ValueError("other_dark_frames_adu must match dark_frames_adu")
+    instrument_background = _detector_map(
+        "instrument_background_adu", instrument_background_adu, shape
+    )
+    longest_light = (
+        None
+        if longest_exposure_light_adu is None
+        else _detector_map(
+            "longest_exposure_light_adu", longest_exposure_light_adu, shape
         )
-    if np.any(~np.isfinite(instrument_background)):
-        raise ValueError("instrument_background_adu must contain finite values")
+    )
     gain = _positive_float("gain_e_per_adu", gain_e_per_adu)
     mad_scale = _positive_float("mad_to_sigma", mad_to_sigma)
     saturation = _positive_float("saturation_adu", saturation_adu)
@@ -656,8 +905,15 @@ def calibrate_image(
         "trace_half_width_rows",
         trace_half_width_rows,
     )
-    if 2 * half_width + 1 >= dark.shape[1]:
-        raise ValueError("trace width must leave detector rows outside the trace")
+    if 2 * half_width + 1 >= n_rows:
+        raise ValueError(
+            "trace width must leave detector rows outside the trace; use a "
+            "smaller trace_half_width_rows"
+        )
+    trace_width = _positive_integer(
+        "trace_averaging_width_columns",
+        trace_averaging_width_columns,
+    )
     profile_width = _positive_integer(
         "profile_smoothing_width_columns",
         profile_smoothing_width_columns,
@@ -670,6 +926,10 @@ def calibrate_image(
         "ridge_smoothing_sigma_columns",
         ridge_smoothing_sigma_columns,
     )
+    minimum_snr = _positive_float("minimum_profile_snr", minimum_profile_snr)
+    full_snr = _positive_float("full_profile_snr", full_profile_snr)
+    if minimum_snr >= full_snr:
+        raise ValueError("minimum_profile_snr must be below full_profile_snr")
     row_sigma = _positive_float("row_smoothing_sigma_rows", row_smoothing_sigma_rows)
     probability_floor = _positive_float(
         "minimum_row_probability", minimum_row_probability)
@@ -691,159 +951,137 @@ def calibrate_image(
     if not 0.0 < inner_fraction < 1.0:
         raise ValueError("inner_validation_fraction must lie strictly in (0, 1)")
     prior_seed = int(charge_prior_seed)
+    center = None
+    if trace_center_rows is not None:
+        center = np.asarray(trace_center_rows, dtype=np.float64)
+        if (
+            center.shape != (n_columns,)
+            or np.any(~np.isfinite(center))
+            or np.any((center < 0) | (center > n_rows - 1))
+        ):
+            raise ValueError(
+                "trace_center_rows must hold one detector row per column"
+            )
+        center = np.rint(center).astype(np.intp)
 
-    (
-        master,
-        dark_variance,
-        dark_offsets,
-        dark_residual,
-        dark_scale,
-    ) = _image_dark_statistics(
-        dark,
+    settings = _DarkSettings(
         mad_to_sigma=mad_scale,
         pilot_frames=n_pilot,
         offset_stride=stride,
         variance_clip_sigma=clip_sigma,
         minimum_sigma_adu=sigma_floor,
-    )
-    events = _image_dark_events(
-        dark,
-        dark_residual,
-        dark_scale,
         saturation_adu=saturation,
         seed_sigma=seed_threshold,
         growth_sigma=growth_threshold,
         ceiling_adu=ceiling,
     )
-    if events.size.size == 0:
-        raise ValueError("closed-shutter stack contains no detected particle events")
-
-    # Algorithm S1a steps 5-6.  The amplitude sample drops ceiling events and
-    # non-positive charges; each surviving pixel carries the censoring
-    # threshold L_j = 3 Chat_j / nu_j, and the component count is chosen on a
-    # held-out partition of the dark frames rather than fixed in advance.
-    usable = (~events.at_ceiling) & (events.charge_adu > 0.0)
-    charges = events.charge_adu[usable]
-    if charges.size < 2 * maximum_components:
-        raise ValueError("too few event pixels to fit the charge prior")
-    thresholds = np.minimum(
-        3.0 * charges / np.clip(events.zscore[usable], 1e-12, None),
-        charges,
-    )
-    validation_start = int(
-        np.ceil((1.0 - inner_fraction) * float(dark.shape[0]))
-    )
-    inner_fit = events.frame[usable] < max(1, validation_start)
-    if not inner_fit.any() or inner_fit.all():
-        inner_fit = np.arange(charges.size) % 5 != 4
-    prior_fit = select_charge_prior(
-        charges,
-        thresholds,
-        inner_fit,
+    own_dark = _measure_dark_stack("dark_frames_adu", dark, settings)
+    particle_prior, n_events, n_event_pixels = _pooled_particle_prior(
+        [
+            own_dark,
+            *(
+                _measure_dark_stack("other_dark_frames_adu", frames, settings)
+                for frames in other_dark
+            ),
+        ],
+        row_smoothing_sigma=row_sigma,
+        probability_floor=probability_floor,
+        probability_cap=probability_cap,
         maximum_components=maximum_components,
+        inner_fraction=inner_fraction,
         random_seed=prior_seed,
     )
-    amplitude_scales = np.asarray(prior_fit["scales_adu"], dtype=np.float64)
-    amplitude_weights = np.asarray(prior_fit["weights"], dtype=np.float64)
-    event_sizes = events.size
-    event_rows = events.row
-    row_counts = np.bincount(event_rows, minlength=dark.shape[1]).astype(np.float64)
-    # Algorithm S1a step 2: a Gaussian of sigma_pi rows, not a box. A box of
-    # width 9 has an equivalent sigma near 2.6, so it leaves the box-edge
-    # structure of the raw per-row counts in the prior.
-    row_counts = ndi.gaussian_filter1d(row_counts, sigma=row_sigma, mode="nearest")
-    row_probability = (row_counts + 0.5) / (
-        dark.shape[0] * dark.shape[2] + 0.5 * dark.shape[1]
-    )
-    # Algorithm S1a step 4: the calibrated probability bounds are applied
-    # after fitting. Without the upper bound a hot-pixel row or a light leak
-    # can drive a row prior arbitrarily close to one.
-    row_probability = np.clip(row_probability, probability_floor, probability_cap)
-    particle_prior = ParticlePrior(
-        row_probability=row_probability,
-        amplitude_scales_adu=amplitude_scales,
-        amplitude_weights=amplitude_weights,
-        maximum_event_pixels=int(np.max(event_sizes)),
-    )
-
-    # D^sub = D + B^inst, Algorithm S1a step 8. Everything downstream of the
-    # template -- b_x, the profile candidates and the residual correction --
-    # is measured against this, not against the master dark alone.
-    subtracted_dark = master + instrument_background
-    sample_template = _aligned_image_template(sample, subtracted_dark)
-    sample_floor = np.percentile(sample_template, 20.0, axis=0)
-    measured_sample = np.clip(sample_template - sample_floor[None, :], 0.0, None)
-    measured_sample = ndi.uniform_filter1d(
-        measured_sample,
-        size=profile_width,
-        axis=1,
-        mode="nearest",
-    )
-    detector_rows = np.arange(dark.shape[1], dtype=np.float64)[:, None]
-    # The ridge is the per-column brightest row, then smoothed. The previous
-    # estimator anchored on a single global argmax of the row sum and took a
-    # centroid in a window about it, which cannot follow a trace that curves
-    # by more than the half-width across the detector and is pulled by any
-    # off-trace structure inside the window. A long median rejects columns
-    # where the argmax jumps, and the Gaussian leaves a smooth curve.
-    raw_ridge = np.argmax(measured_sample, axis=0).astype(np.float64)
-    ridge = ndi.median_filter(raw_ridge, size=ridge_width, mode="nearest")
-    ridge = ndi.gaussian_filter1d(ridge, sigma=ridge_sigma, mode="nearest")
-    ridge = np.clip(np.rint(ridge).astype(np.intp), 0, dark.shape[1] - 1)
-    trace_mask = np.abs(detector_rows - ridge[None, :]) <= half_width
-    sample_trace = measured_sample * trace_mask
-    sample_normalization = sample_trace.sum(axis=0)
-    measured_sample_profile = np.divide(
-        sample_trace,
-        sample_normalization[None, :],
-        out=np.zeros_like(sample_trace),
-        where=sample_normalization[None, :] > 0,
-    )
-
-    diffuse = np.empty(dark.shape[2], dtype=np.float64)
-    for column in range(dark.shape[2]):
-        off_trace = sample_template[~trace_mask[:, column], column]
-        diffuse[column] = float(np.median(off_trace))
-    diffuse = ndi.median_filter(diffuse, size=profile_width, mode="nearest")
-    optical_template = (
-        np.clip(
-            sample_template - diffuse[None, :],
-            0.0,
-            None,
+    if n_events < _RELIABLE_DARK_EVENTS:
+        _warn_caller(
+            f"the closed-shutter frames hold {n_events} particle events, the "
+            f"largest of {particle_prior.maximum_event_pixels} pixels. A larger "
+            f"event is left uncorrected, as about one in {n_events + 1} will "
+            "be; more closed-shutter frames make that rarer"
         )
-        * trace_mask
+    master = own_dark.master_adu
+    dark_variance = own_dark.variance_adu2
+
+    # Stage 4 of Algorithm S1.  All light in the sample frames, then the part
+    # that grows with the exposure.
+    all_light = _average_light(
+        "sample_profile_frames_adu",
+        sample,
+        master,
+        maximum_frames=None,
+        offset_stride=stride,
     )
-    optical_template = ndi.uniform_filter1d(
-        optical_template,
-        size=profile_width,
-        axis=1,
-        mode="nearest",
-    )
-    optical_template *= trace_mask
-    normalization = optical_template.sum(axis=0)
-    profile = np.divide(
-        optical_template,
-        normalization[None, :],
-        out=measured_sample_profile.copy(),
-        where=normalization[None, :] > 0,
-    )
-    # Algorithm S1a step 16: the shot term comes from the off-trace diffuse
-    # photo level, not from the dark master.  The master is overwhelmingly
-    # the detector pedestal, which carries no shot noise; using it inflates
-    # the detector variance by roughly the pedestal-to-diffuse ratio and
-    # collapses every event z-score in Algorithm S1b.
-    # B^inst is light too: it is subtracted from the signal, but its shot noise
-    # stays in every pixel, so the level used here includes it.
-    light = np.empty(dark.shape[2], dtype=np.float64)
-    for column in range(dark.shape[2]):
-        rows = ~trace_mask[:, column]
-        light[column] = float(
-            np.median(
-                sample_template[rows, column] + instrument_background[rows, column]
-            )
+    readout_light_left = False
+    if not np.any(instrument_background):
+        # whatever number of rows the caller wants to use
+        instrument_background = estimate_readout_light(
+            all_light, usual_half_width(n_rows)
         )
-    light = ndi.median_filter(light, size=profile_width, mode="nearest")
-    detector_variance = dark_variance + np.clip(light, 0.0, None)[None, :] / gain
+        readout_light_left = not np.any(
+            instrument_background
+        ) and readout_light_suspected(all_light)
+    own_light = all_light - instrument_background
+    rows_light = own_light if longest_light is None else longest_light
+    found = locate_trace(
+        rows_light,
+        half_width_rows=half_width,
+        averaging_width_columns=trace_width,
+        smoothing_width_columns=ridge_width,
+        smoothing_sigma_columns=ridge_sigma,
+    )
+    found_mask = trace_rows(found, n_rows, half_width)
+    if longest_light is not None:
+        # The offset of two stacks can differ by an ADU or two, which over all
+        # rows is more than the light of a weak sample.
+        rows_light = rows_light - np.median(rows_light[~found_mask])
+    rows_given = center is not None
+    if center is None:
+        center = found
+    trace_mask = trace_rows(center, n_rows, half_width)
+    _check_lit_rows(
+        rows_light,
+        found_mask,
+        trace_mask if rows_given else None,
+        from_series=longest_light is not None,
+        readout_light_left=readout_light_left,
+    )
+    diffuse = column_level(own_light, trace_mask, profile_width)
+    profile, amount = measured_profile(
+        own_light, trace_mask, diffuse, profile_width
+    )
+    weight = own_profile_weight(
+        amount,
+        dark_variance,
+        trace_mask,
+        minimum_snr=minimum_snr,
+        full_snr=full_snr,
+    )
+    if longest_light is not None:
+        longest_profile, longest_amount = measured_profile(
+            longest_light,
+            trace_mask,
+            column_level(longest_light, trace_mask, profile_width),
+            profile_width,
+        )
+        # Sample frames brighter than the longest exposure given have nothing
+        # to borrow from it.
+        if longest_amount.sum() > amount.sum():
+            profile = weight * profile + (1.0 - weight) * longest_profile
+
+    # The light outside the trace adds its shot noise to every pixel.  The
+    # instrumental background is light too: it is subtracted from the signal,
+    # but its shot noise stays.  The dark image is mostly the electronic
+    # offset, which carries no shot noise.
+    level = np.clip(column_level(all_light, trace_mask, profile_width), 0.0, None)
+    # Light collected during the readout lies only on rows read after the lit
+    # ones.  Where those are the minority the column's level misses it, so a
+    # pixel gets at least the shot noise of its own background.
+    own_background = diffuse[None, :] + ndi.uniform_filter1d(
+        instrument_background, profile_width, axis=1, mode="nearest"
+    )
+    detector_variance = (
+        dark_variance + np.maximum(level[None, :], own_background) / gain
+    )
+    optical_template = np.clip(own_light - diffuse[None, :], 0.0, None) * trace_mask
     numerator = np.sum(profile * optical_template / detector_variance, axis=0)
     denominator = np.sum(profile * profile / detector_variance, axis=0)
     template_spectrum = np.divide(
@@ -852,29 +1090,22 @@ def calibrate_image(
         out=np.zeros_like(numerator),
         where=denominator > 0,
     )
-    model = build_image_model(
-        optical_template,
-        trace_mask,
-        particle_prior,
-        detector_variance_adu2=detector_variance,
-        spatial_profile_template=profile,
-        template_spectrum_adu=template_spectrum,
-        # Algorithm S1a step 19: discard rows below 0.002 of their column
-        # maximum.  build_image_model already defaults to this; passing 0.0
-        # kept every trace-mask row, each contributing a near-zero profile
-        # weight with a full variance term.
-        relative_profile_floor=0.002,
-    )
 
-    # Algorithm S1a steps 17-18: correct the profile against its own
-    # training frames before shipping it.  The first model is built only to
-    # supply the support and the extraction weights the residual is measured
-    # with; what the caller receives is the corrected profile.
-    # The subtracted background is D + B^inst. b_x is a separate calibrated
-    # quantity: it sets the per-column baseline of the profile candidates and
-    # the diffuse shot term, and is deliberately not subtracted here, since
-    # doing so would remove real diffuse signal at correction time.
-    background = subtracted_dark
+    def model_with(row_profile: np.ndarray) -> ImageModel:
+        return build_image_model(
+            optical_template,
+            trace_mask,
+            particle_prior,
+            detector_variance_adu2=detector_variance,
+            spatial_profile_template=row_profile,
+            template_spectrum_adu=template_spectrum,
+            relative_profile_floor=0.002,
+        )
+
+    # The off-trace level of the sample is part of the profile's baseline but
+    # is not subtracted from a frame, where it may be signal.
+    background = master + instrument_background
+    model = model_with(profile)
     profile_residual = _profile_residual(
         sample,
         background,
@@ -882,25 +1113,89 @@ def calibrate_image(
         gain=gain,
         maximum_frames=training_frames,
     )
-    model = build_image_model(
-        optical_template,
-        trace_mask,
-        particle_prior,
-        detector_variance_adu2=detector_variance,
-        spatial_profile_template=_corrected_profile(model.profile, profile_residual),
-        template_spectrum_adu=template_spectrum,
-        relative_profile_floor=0.002,
+    # With little light the residual is mostly noise, so it is applied in the
+    # same proportion as the column's own profile.
+    model = model_with(
+        _corrected_profile(model.profile, profile_residual * weight[None, :])
     )
     return ImageCalibration(
         background_adu=background,
         model=model,
         dark_master_adu=master,
         dark_variance_adu2=dark_variance,
-        dark_frame_offsets_adu=dark_offsets,
+        dark_frame_offsets_adu=own_dark.offsets_adu,
         diffuse_photo_adu=diffuse,
-        n_dark_events=int(event_sizes.size),
-        n_dark_event_pixels=int(events.charge_adu.size),
+        n_dark_events=n_events,
+        n_dark_event_pixels=n_event_pixels,
+        trace_center_rows=center,
     )
+
+
+def _check_lit_rows(
+    light: np.ndarray,
+    found: np.ndarray,
+    given: np.ndarray | None,
+    *,
+    from_series: bool,
+    readout_light_left: bool,
+) -> None:
+    """Warn where the images do not support the rows taken to be lit.
+
+    ``found`` marks the rows that hold most light, ``given`` those that the
+    caller asked for, if any.
+    """
+
+    shown = light_outside_trace(light, found) <= 1.0
+    # light that is the same on all rows does not tell them apart
+    uneven = light - np.median(light[~found])
+    if from_series and not shown:
+        message = (
+            "the frames of the longest exposure show no clearly lit rows, so "
+            "events can be missed; either a pair in exposure_series is not in "
+            "the order (closed_shutter, open_shutter), or the sample gives "
+            "little light even at that exposure and a longer one is needed"
+        )
+    elif readout_light_left:
+        message = (
+            "the sample frames seem to hold light that was collected during "
+            "the readout, but too few rows show it to tell it from the "
+            "signal; the extracted spectrum can come out too high and events "
+            "can be missed; frames at two or more exposures (exposure_series) "
+            "tell the two apart"
+        )
+    elif not shown and given is None:
+        message = (
+            "the sample frames show no clearly lit rows, so the rows used may "
+            "be the wrong ones and events can be missed; frames at two or "
+            "more exposures (exposure_series) show which rows are lit"
+        )
+    elif (
+        given is not None
+        and rises_above_noise(uneven)
+        and uneven[given].sum() < 0.5 * uneven[found].sum()
+    ):
+        message = (
+            "the rows given as trace_center_rows hold less than half as much "
+            "light as other rows, so events can be missed; check that they "
+            "count from the first row of the images and, if they come from two "
+            "exposures, that the shorter one was subtracted from the longer one"
+        )
+    else:
+        return
+    _warn_caller(message)
+
+
+def _detector_map(
+    name: str,
+    values: np.ndarray,
+    shape: tuple[int, int],
+) -> np.ndarray:
+    result = np.asarray(values, dtype=np.float64)
+    if result.shape != shape:
+        raise ValueError(f"{name} must be a 2-D map matching the detector")
+    if np.any(~np.isfinite(result)):
+        raise ValueError(f"{name} must contain finite values")
+    return result
 
 
 def _nanmedian(values: np.ndarray, *, axis: int) -> np.ndarray:
@@ -1034,6 +1329,32 @@ def estimate_temporal_statistics(
     )
 
 
+def successive_difference_variance(
+    stack_adu: np.ndarray,
+    statistics: TemporalStatistics,
+    *,
+    saturation_adu: float = 65535.0,
+) -> np.ndarray:
+    """Noise variance of one spectrum, from differences of successive spectra.
+
+    Half the mean squared difference between each spectrum and the next, after
+    the common offsets are removed. Slow changes of the sample hardly enter it.
+    Differences more than five robust standard deviations from their median,
+    as left by particle events, are left out.
+    """
+
+    data = _validated_stack(stack_adu)
+    valid = np.isfinite(data) & (data < _positive_float("saturation_adu", saturation_adu))
+    centered = np.where(valid, data, statistics.master_adu[None, :])
+    centered = centered - statistics.frame_offsets_adu[:, None]
+    step = np.diff(centered, axis=0)
+    step = step - np.median(step, axis=0)
+    scale = np.maximum(1.4826 * np.median(np.abs(step), axis=0), 1e-12)
+    kept = np.abs(step) <= 5.0 * scale
+    total = np.sum(np.where(kept, step * step, 0.0), axis=0)
+    return total / np.maximum(np.sum(kept, axis=0) - 1, 1) / 2.0
+
+
 def _true_runs(mask: np.ndarray) -> list[tuple[int, int]]:
     padded = np.r_[False, np.asarray(mask, dtype=bool), False].astype(np.int8)
     changes = np.diff(padded)
@@ -1081,6 +1402,9 @@ _MAD_TO_SIGMA = 1.4826
 # seed threshold as a particle event of one or two columns.  On pure noise
 # that began below 300 frames and was a few events per frame at 30.
 _RELIABLE_PILOT_FRAMES = 300
+# RACER-1D takes the noise of a spectrum from differences of successive
+# reference spectra.  With few of them the noise of a column scatters widely.
+_RELIABLE_REFERENCE_SPECTRA = 50
 
 
 def _image_event_scale(
@@ -1354,12 +1678,13 @@ def _exposure_key_ms(value: Any) -> float:
 
 
 def fit_instrument_background(
-    exposure_series: Mapping[float, tuple[np.ndarray, np.ndarray]],
+    exposure_series: Mapping[float, tuple[Any, Any]],
     *,
-    open_frames: int = 9,
+    open_frames: int = 51,
     closed_frames: int = 31,
+    saturation_adu: float = 65535.0,
 ) -> np.ndarray:
-    """Measure the fixed light level of each pixel from an exposure series.
+    """Measure the light of each pixel that does not grow with the exposure.
 
     The mapping takes an exposure in milliseconds to a pair of stacks,
     ``(closed_shutter, open_shutter)``, each of shape
@@ -1368,9 +1693,32 @@ def fit_instrument_background(
     is fitted to each pixel's open-minus-closed level against exposure and
     its intercept is returned, in ADU.
 
-    Medians over a few evenly spaced frames keep particle events out.  A
-    stack may be an array or an array-like store that is indexed by frame.
+    Each exposure is weighted by the inverse square of its exposure time: the
+    light of a sample changes a little from one acquisition to the next, and
+    such a change matters least at short exposures.  An exposure at which a
+    pixel is nearly saturated is left out for that pixel.  Medians over a few
+    evenly spaced frames keep particle events out.  A stack may be an array or
+    an array-like store that is indexed by frame.
     """
+
+    background, _ = _fit_exposure_series(
+        exposure_series,
+        open_frames=open_frames,
+        closed_frames=closed_frames,
+        saturation_adu=saturation_adu,
+    )
+    return background
+
+
+def _fit_exposure_series(
+    exposure_series: Mapping[float, tuple[Any, Any]],
+    *,
+    open_frames: int = 51,
+    closed_frames: int = 31,
+    offset_stride: int = 8,
+    saturation_adu: float = 65535.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Instrumental background, and the other light at the longest exposure."""
 
     if not isinstance(exposure_series, Mapping):
         raise TypeError(
@@ -1384,8 +1732,11 @@ def fit_instrument_background(
         )
     n_open = _positive_integer("open_frames", open_frames)
     n_closed = _positive_integer("closed_frames", closed_frames)
+    limit = _nearly_saturated_adu(_positive_float("saturation_adu", saturation_adu))
     exposures: list[float] = []
     levels: list[np.ndarray] = []
+    below_limit: list[np.ndarray] = []
+    dark_below_limit: list[np.ndarray] = []
     for exposure_ms, pair in exposure_series.items():
         exposure = _exposure_key_ms(exposure_ms)
         if exposure in exposures:
@@ -1394,43 +1745,56 @@ def fit_instrument_background(
             raise TypeError(
                 "each exposure needs a (closed_shutter, open_shutter) pair"
             )
-        closed = _stack_median("closed_shutter", pair[0], n_closed)
-        opened = _stack_median("open_shutter", pair[1], n_open)
-        if closed.shape != opened.shape or (
-            levels and levels[0].shape != opened.shape
+        closed = _image_frames("closed_shutter", pair[0])
+        opened = _image_frames("open_shutter", pair[1])
+        shape = tuple(closed.shape[1:])
+        if shape != tuple(opened.shape[1:]) or (
+            levels and levels[0].shape != shape
         ):
             raise ValueError(
                 "every image stack in exposure_series must have the same "
                 "detector rows and columns"
             )
-        exposures.append(exposure)
-        levels.append(opened - closed)
-    time = np.asarray(exposures, dtype=np.float64)
-    level = np.stack(levels)
-    centred = time - time.mean()
-    slope = np.tensordot(centred, level, axes=1) / np.sum(centred**2)
-    return level.mean(axis=0) - slope * time.mean()
-
-
-def _stack_median(name: str, stack: Any, maximum: int) -> np.ndarray:
-    shape = getattr(stack, "shape", None)
-    if shape is None:
-        stack = np.asarray(stack)
-        shape = stack.shape
-    if len(shape) != 3 or int(shape[0]) < 3:
-        raise ValueError(
-            f"{name} must have shape "
-            "(at least three frames, detector rows, detector columns)"
+        dark, _ = _master_dark(
+            "closed_shutter",
+            closed,
+            pilot_frames=max(3, n_closed),
+            offset_stride=offset_stride,
         )
-    frames = np.stack(
-        [
-            np.asarray(stack[int(index)], dtype=np.float64)
-            for index in _evenly_spaced_indices(int(shape[0]), max(3, maximum))
-        ]
-    )
-    if np.any(~np.isfinite(frames)):
-        raise ValueError(f"{name} must contain finite detector values")
-    return np.median(frames, axis=0)
+        exposures.append(exposure)
+        levels.append(
+            _average_light(
+                "open_shutter",
+                opened,
+                dark,
+                maximum_frames=n_open,
+                offset_stride=offset_stride,
+            )
+        )
+        below_limit.append(levels[-1] + dark < limit)
+        dark_below_limit.append(dark < limit)
+    time = np.asarray(exposures, dtype=np.float64)[:, None, None] / min(exposures)
+    level = np.stack(levels)
+    usable = np.stack(below_limit)
+    # A line needs two exposures.  A pixel without them keeps all of them; one
+    # that is saturated in the dark as well is defective and not worth a word.
+    unknown = np.count_nonzero(usable, axis=0) < 2
+    usable |= unknown
+    n_unknown = int(np.count_nonzero(unknown & np.any(dark_below_limit, axis=0)))
+    if n_unknown:
+        _warn_caller(
+            f"{n_unknown} pixels are nearly saturated at all but one of the "
+            "exposures in exposure_series, so the light that does not grow "
+            "with the exposure is not known there and their signal can come "
+            "out too low; add a shorter exposure"
+        )
+    weight = usable / time**2
+    sum_w = weight.sum(axis=0)
+    sum_t = (weight * time).sum(axis=0)
+    sum_tt = np.count_nonzero(usable, axis=0)
+    share = weight * (sum_tt - time * sum_t) / (sum_w * sum_tt - sum_t**2)
+    background = np.sum(share * level, axis=0)
+    return background, level[int(np.argmax(time))] - background
 
 
 def fit_event_rate(
@@ -1630,7 +1994,13 @@ def calibrate_spectrum_reference(
     temporal_iterations: int = 2,
     minimum_sigma_adu: float = 0.5,
 ) -> TemporalStatistics:
-    """Measure an independent open-reference stack with dark fallbacks."""
+    """Measure an independent open-reference stack with dark fallbacks.
+
+    The variance is that of one spectrum, from differences of successive
+    spectra, and never below the dark variance.  The stack therefore holds
+    single spectra, not averages, in the order they were recorded.  About 100
+    spectra are enough; a warning says so when there are fewer than 50.
+    """
 
     if not isinstance(dark, SpectrumDarkCalibration):
         raise TypeError("dark must be SpectrumDarkCalibration")
@@ -1641,9 +2011,22 @@ def calibrate_spectrum_reference(
         iterations=temporal_iterations,
         minimum_sigma_adu=minimum_sigma_adu,
     )
+    n_spectra = int(reference.frame_offsets_adu.size)
+    if n_spectra < _RELIABLE_REFERENCE_SPECTRA:
+        _warn_caller(
+            f"the noise of a spectrum rests on {n_spectra} reference spectra; "
+            f"below {_RELIABLE_REFERENCE_SPECTRA} it is uncertain, and "
+            "particle events can be missed or signal removed. About 100 "
+            "single spectra in the order they were recorded are enough"
+        )
     return TemporalStatistics(
         master_adu=reference.master_adu,
-        variance_adu2=np.maximum(reference.variance_adu2, dark.variance_adu2),
+        variance_adu2=np.maximum(
+            successive_difference_variance(
+                stack_adu, reference, saturation_adu=saturation_adu
+            ),
+            dark.variance_adu2,
+        ),
         frame_offsets_adu=reference.frame_offsets_adu,
         valid_counts=reference.valid_counts,
     )

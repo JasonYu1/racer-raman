@@ -153,7 +153,7 @@ def test_variance_follows_the_returned_posterior_through_every_exit() -> None:
     at its iteration cap with the last two iterations still different."""
 
     values, variance = _hard_spectrum()
-    config = dataclasses.replace(sp._default_hybrid_bayes(), local_blend=False,
+    config = dataclasses.replace(sp.BayesianSpectrumConfig(), local_blend=False,
                                  maximum_iterations=2)
     with _Spy("_posterior_and_charge") as posterior, \
             _Spy("_trim_long_runs") as trim:
@@ -192,7 +192,7 @@ def test_variance_follows_the_returned_posterior_through_every_exit() -> None:
 def test_variance_formula_holds_at_the_released_settings() -> None:
     values, variance = _hard_spectrum()
     result = sp._bayesian_despike(values, variance, _prior(),
-                                  sp._default_hybrid_bayes())
+                                  sp.BayesianSpectrumConfig())
     assert result["converged"]
     assert np.allclose(result["variance_adu2"],
                        _expected_variance(result, values, variance),
@@ -207,7 +207,7 @@ def test_a_sparse_library_does_not_collapse_the_charge_uncertainty() -> None:
     samples = np.array([120.0, 400.0, 1500.0, 6000.0, 15000.0, 28000.0])
     values, variance = _flat_spectrum(spike=3400.0)
     clean, _ = _flat_spectrum(spike=0.0)
-    config = dataclasses.replace(sp._default_hybrid_bayes(), local_blend=False)
+    config = dataclasses.replace(sp.BayesianSpectrumConfig(), local_blend=False)
     result = sp._bayesian_despike(values, variance, _prior(samples), config)
     x = SPIKE_COLUMN
     q = float(result["posterior"][x])
@@ -235,10 +235,10 @@ def test_blending_with_the_local_estimate_earns_no_smaller_variance() -> None:
 
     values, variance = _flat_spectrum()
     blended = sp._bayesian_despike(values, variance, _prior(),
-                                   sp._default_hybrid_bayes())
+                                   sp.BayesianSpectrumConfig())
     plain = sp._bayesian_despike(
         values, variance, _prior(),
-        dataclasses.replace(sp._default_hybrid_bayes(), local_blend=False))
+        dataclasses.replace(sp.BayesianSpectrumConfig(), local_blend=False))
     corrected = np.asarray(blended["event_model_adu"]) > 0.0
     assert corrected[SPIKE_COLUMN]
     assert blended["spectrum"][SPIKE_COLUMN] != plain["spectrum"][SPIKE_COLUMN]

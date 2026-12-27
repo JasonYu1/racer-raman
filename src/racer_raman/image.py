@@ -202,8 +202,8 @@ class ImageConfig:
     baseline_iterations: int = 6
     convergence_fraction: float = 1.0e-4
     denominator_fraction: float = 1.0e-6
-    minimum_information_fraction: float = 0.20
-    minimum_data_fraction: float = 0.20
+    minimum_information_fraction: float = 0.02
+    minimum_data_fraction: float = 0.02
     minimum_finite_center_fraction: float = 0.50
     use_spectrum_reference: bool = False
     gaussian_minimum_expected_electrons: float = 0.0
@@ -216,11 +216,12 @@ class ImageConfig:
     ring_radii: tuple[int, ...] = (1, 2)
     ring_minimum_counts: tuple[int, ...] = (3, 8)
     use_diagonal_connectivity: bool = True
-    maximum_component_width_columns: int = 10
+    maximum_component_width_columns: int = 40
     uncertainty_inflation: float = 1.0
     halo_radius: int = 1
     halo_residual_z: float = 0.0
     halo_conditional_prior: float = 0.0875
+    halo_report_probability: float = 0.5
 
     def validate(self) -> None:
         positive = (
@@ -275,6 +276,8 @@ class ImageConfig:
             raise ValueError("halo_residual_z must be finite")
         if not 0 <= float(self.halo_conditional_prior) < 1:
             raise ValueError("halo_conditional_prior must lie in [0, 1)")
+        if not 0 < float(self.halo_report_probability) <= 1:
+            raise ValueError("halo_report_probability must lie in (0, 1]")
 
 
 def build_image_model(
@@ -659,7 +662,7 @@ def _solve_spectrum_update(
     data_precision = _column_sum(
         support_x, clean_probability * profile**2 * inverse_variance, n_columns
     )
-    # Algorithm S1c statements 16.1-16.2: the refit sums run over I_x. An
+    # The sums of the refit run over the usable pixels of a column. An
     # excluded pixel has its clean weight and inverse variance zeroed, but a
     # non-finite expected charge still propagates NaN through the product,
     # so mask the residual before the column sum rather than relying on the
@@ -812,8 +815,8 @@ def _base_inference(
         & np.isfinite(profile)
         & (profile > 0)
     )
-    # Algorithm S1b statement 1: X_i = Y_i - D_i(t) - B_i^inst, and nothing
-    # further. The frame offset was removed with the dark in Algorithm S1a.
+    # Stage 5 of Algorithm S1: the dark image and the instrumental background
+    # are subtracted, and nothing further.
     signal_support = raw_support - background[y, x]
     prior_mean, prior_precision, initial_variance = _reference_terms(
         signal_support, model, config
@@ -1140,9 +1143,9 @@ def _profile_extract(
     accepted_image = np.zeros_like(grown)
     out_of_model_image = np.zeros_like(grown)
     raw = np.asarray(frame, dtype=float)
-    # Algorithm S1c statement 8 accepts a component only when |e| <= A_max.
-    # A_max is a calibrated quantity, so there is no sentinel that would let
-    # the area clause pass for every component.
+    # Stage 8 of Algorithm S1 accepts a component only up to the area of the
+    # largest calibrated event. That is a calibrated quantity, so there is no
+    # sentinel that would let the area clause pass for every component.
     maximum_pixels = int(model.particle_prior.maximum_event_pixels)
     for label_id in range(1, int(count) + 1):
         component = labels == label_id
@@ -1252,6 +1255,13 @@ def _profile_extract(
             update, np.asarray(revised["expected_charge"], dtype=float), expected_charge
         )
 
+    # A halo pixel that is more likely than not part of the event is reported too,
+    # and a column that holds only such pixels also receives the refit.
+    detected_support = accepted_support.copy()
+    accepted_support = accepted_support | (
+        halo_support & (probability >= float(config.halo_report_probability))
+    )
+
     corrected = np.zeros(n_columns, dtype=bool)
     np.logical_or.at(corrected, x, accepted_support)
     refit_ok = (
@@ -1288,6 +1298,7 @@ def _profile_extract(
         "spectrum": spectrum,
         "spectrum_variance": spectrum_variance,
         "accepted_support": accepted_support,
+        "detected_support": detected_support,
         "halo_support": halo_support,
         "out_of_model_support": out_of_model_image[model.support_y, model.support_x],
         "self_excluded_residual_z": residual_z,

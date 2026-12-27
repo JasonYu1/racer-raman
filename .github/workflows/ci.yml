@@ -51,6 +51,12 @@ jobs:
       - name: Run image-mode tests
         run: python tests/test_image_calibration.py
 
+      - name: Image calibration with several exposures and with one
+        run: python tests/test_exposures.py
+
+      - name: Settings and rules of the article
+        run: python tests/test_settings.py
+
       - name: Run row-summed tests
         run: python tests/test_spectrum_reference.py
 

@@ -15,12 +15,14 @@ from .calibration import (
     ProjectedEvents,
     SpectrumDarkCalibration,
     TemporalStatistics,
+    _fit_exposure_series,
+    _nearly_saturated_adu,
     calibrate_image,
     calibrate_spectrum_dark,
     calibrate_spectrum_reference,
-    fit_instrument_background,
 )
 from .image import ImageConfig, clean_image
+from .optical_profile import usual_half_width
 from .spectrum import HybridSpectrumConfig, clean_spectrum
 
 __all__ = ["CorrectionInfo", "ImageCalibrator", "SpectrumCalibrator"]
@@ -120,7 +122,27 @@ def _resolved_positive_float(
     return result
 
 
-def _image_stack(name: str, value: Any) -> np.ndarray:
+def _same_stack(one: Any, other: Any) -> bool:
+    """Whether two image stacks are the same one, judged by the first frame.
+
+    One of them may end earlier than the other.
+    """
+
+    return one is other or (
+        tuple(one.shape[1:]) == tuple(other.shape[1:])
+        and np.array_equal(np.asarray(one[0]), np.asarray(other[0]))
+    )
+
+
+def _image_stack(name: str, value: Any) -> Any:
+    """An image stack as an array, or unread where it is an array-like store."""
+
+    if (
+        not _is_dataframe(value)
+        and len(getattr(value, "shape", ())) == 3
+        and hasattr(value, "dtype")
+    ):
+        return value
     array = _numeric_array(name, value)
     if not _is_dataframe(value):
         return array
@@ -204,7 +226,9 @@ class CorrectionInfo:
 
     From ``ImageCalibrator`` it is the variance of ``extracted_spectrum_adu``,
     the profile-weighted estimate of the optical signal summed over the rows
-    of each column.  It is conditional on the pixels the correction accepted as
+    of each column, without the first and the last detector row: where the
+    lit rows reach the edge of the image, the light of that row is missing.
+    The variance is conditional on the pixels the correction accepted as
     particle charge: it grows as pixels are excluded, but it carries no term
     for a wrong decision.  It is infinite where the correction abstained or
     the column lies outside the calibrated profile, and the extracted spectrum
@@ -269,6 +293,7 @@ class ImageCalibrator:
         instrument_background_adu: Any = None,
         *,
         exposure_series: Mapping[float, tuple[Any, Any]] | None = None,
+        trace_center_rows: np.ndarray | None = None,
         gain_e_per_adu: float | None = None,
         saturation_adu: float | None = None,
     ) -> ImageCalibrator:
@@ -276,70 +301,104 @@ class ImageCalibrator:
 
         Closed- and open-shutter frames at the exposure in use are enough.
         ``exposure_series`` adds both kinds of frames at two or more
-        exposures, ``{exposure_ms: (closed_shutter, open_shutter)}``.  The
-        fixed light level of each pixel, B^inst, is then measured and
-        subtracted.  Without it that level is taken as zero.
+        exposures of the same sample, ``{exposure_ms: (closed_shutter,
+        open_shutter)}``.  It gives
 
-        ``instrument_background_adu`` gives the same map directly, for a
-        caller who already has it.
+        * the instrumental background, the light of each pixel that does not
+          grow with the exposure time;
+        * the rows that hold the light, and the row profile of columns with
+          little light, both from the longest exposure;
+        * more particle events, because those of all closed-shutter frames
+          are pooled.  Where the series holds the exposure in use, give the
+          same closed-shutter stack in both places, so that no event counts
+          twice.  If one of the two ends earlier, the longer one is used.
+
+        Without it, the light that falls on the detector during the readout
+        is estimated from ``sample_frames_adu``, and the rows and the profile
+        come from those frames alone.  The estimate is rougher the shorter the
+        exposure, and it needs about 50 rows, after any binning, from the
+        first lit row to the end of the image that is read last.  A smaller
+        detector region needs ``exposure_series``.
+
+        ``trace_center_rows`` gives the center of the lit rows in each
+        column, counted from the first row of the images, for a caller who
+        has located it otherwise, such as with a white-light source and
+        ``locate_trace``.
+
+        ``instrument_background_adu`` gives the background directly, for a
+        caller who already has it.  A map of zeros counts as not measured.
+
+        A stack may be a NumPy array, a DataFrame from ``read_image_zarr``, or
+        an array-like store such as a Zarr or HDF5 dataset.
         """
 
-        detector_columns = _matching_detector_columns(
-            dark_frames_adu,
-            sample_frames_adu,
-        )
-        gain = _resolved_positive_float(
-            "gain_e_per_adu",
-            gain_e_per_adu,
-            (dark_frames_adu, sample_frames_adu),
-            default=0.7,
-        )
-        saturation = _resolved_positive_float(
-            "saturation_adu",
-            saturation_adu,
-            (dark_frames_adu, sample_frames_adu),
-            default=65535.0,
-        )
-        dark = _image_stack("dark_frames_adu", dark_frames_adu)
-        sample = _image_stack("sample_frames_adu", sample_frames_adu)
-        _validate_matching_image_rows(dark_frames_adu, sample_frames_adu)
-        if instrument_background_adu is not None and exposure_series is not None:
-            raise ValueError(
-                "give exposure_series or instrument_background_adu, not both"
-            )
+        given = [dark_frames_adu, sample_frames_adu]
         if exposure_series is not None:
             if not isinstance(exposure_series, Mapping):
                 raise TypeError(
                     "exposure_series must map an exposure in milliseconds to "
                     "a (closed_shutter, open_shutter) pair of image stacks"
                 )
-            background = fit_instrument_background(
-                {
-                    exposure: tuple(
-                        _image_stack("exposure_series", stack)
-                        if _is_dataframe(stack)
-                        else stack
-                        for stack in pair
-                    )
-                    for exposure, pair in exposure_series.items()
-                }
+            given += [stack for pair in exposure_series.values() for stack in pair]
+        detector_columns = _matching_detector_columns(*given)
+        gain = _resolved_positive_float(
+            "gain_e_per_adu",
+            gain_e_per_adu,
+            tuple(given),
+            default=0.7,
+        )
+        saturation = _resolved_positive_float(
+            "saturation_adu",
+            saturation_adu,
+            tuple(given),
+            default=65535.0,
+        )
+        dark = _image_stack("dark_frames_adu", dark_frames_adu)
+        sample = _image_stack("sample_frames_adu", sample_frames_adu)
+        series = {
+            exposure: tuple(_image_stack("exposure_series", stack) for stack in pair)
+            for exposure, pair in (exposure_series or {}).items()
+        }
+        _validate_matching_image_rows(*given)
+        if instrument_background_adu is not None and exposure_series is not None:
+            raise ValueError(
+                "give exposure_series or instrument_background_adu, not both"
             )
+        longest_light = None
+        other_dark: list[Any] = []
+        if exposure_series is not None:
+            background, longest_light = _fit_exposure_series(
+                series, saturation_adu=saturation
+            )
+            # The stack at the exposure in use may be part of the series.
+            for closed_shutter, _ in series.values():
+                if not _same_stack(closed_shutter, dark):
+                    other_dark.append(closed_shutter)
+                elif closed_shutter.shape[0] > dark.shape[0]:
+                    dark = closed_shutter
         elif instrument_background_adu is not None:
             background = _numeric_array(
                 "instrument_background_adu", instrument_background_adu
             )
         else:
-            background = np.zeros(dark.shape[1:], dtype=np.float64)
+            background = np.zeros(tuple(dark.shape[1:]), dtype=np.float64)
         calibration = calibrate_image(
             dark,
             sample,
             background,
+            longest_exposure_light_adu=longest_light,
+            other_dark_frames_adu=other_dark,
+            trace_center_rows=trace_center_rows,
+            trace_half_width_rows=usual_half_width(int(dark.shape[1])),
             gain_e_per_adu=gain,
             saturation_adu=saturation,
+            # 65,000 ADU for the 16-bit camera of the article
+            charge_ceiling_adu=saturation * 65000.0 / 65535.0,
         )
         config = ImageConfig(
             gain_e_per_adu=gain,
             saturation_adu=saturation,
+            maximum_peak_raw_adu=_nearly_saturated_adu(saturation),
         )
         config.validate()
         return cls(calibration, config, detector_columns)

@@ -1,11 +1,11 @@
-"""Checks on the image calibration against Algorithm S1a of the supplement.
+"""Checks on the image calibration against Algorithm S1 of the supplement.
 
 Runnable directly (``python tests/test_image_calibration.py``) so it needs
 nothing beyond the package's own dependencies; the ``test_`` names also let
 pytest collect it if that is ever added.
 
 The synthetic detector is built with a known pedestal, a known read noise and
-a known diffuse photo level, chosen so the properties S1a specifies are
+a known diffuse photo level, chosen so the properties it specifies are
 separable: the pedestal is 1000x the diffuse level, so a shot term built from
 the wrong one is off by three orders of magnitude rather than a few percent.
 """
@@ -56,8 +56,16 @@ def _detector() -> tuple[np.ndarray, np.ndarray]:
     return dark, sample
 
 
+def _dark_settings():
+    return cal._DarkSettings(
+        mad_to_sigma=1.4826, pilot_frames=31, offset_stride=8,
+        variance_clip_sigma=6.0, minimum_sigma_adu=0.5,
+        saturation_adu=65535.0, seed_sigma=8.0, growth_sigma=3.0,
+        ceiling_adu=65000.0)
+
+
 def test_pilot_selection_is_evenly_spaced_and_odd():
-    """S1a.1: the master dark comes from N_pilot evenly spaced frames."""
+    """Stage 2: the master dark comes from N_pilot evenly spaced frames."""
 
     index = cal._evenly_spaced_indices(1000, 31)
     assert index.size == 31, index.size
@@ -69,7 +77,7 @@ def test_pilot_selection_is_evenly_spaced_and_odd():
 
 
 def test_offsets_use_the_decimated_grid():
-    """S1a.2/1.6: offsets are medians over every eighth row and column."""
+    """Stage 2: offsets are medians over every eighth row and column."""
 
     rng = np.random.default_rng(1)
     frames = rng.normal(100.0, 5.0, (6, 64, 64))
@@ -84,12 +92,11 @@ def test_offsets_use_the_decimated_grid():
 
 
 def test_finite_pilot_factor_is_applied():
-    """S1a.8: the pilot-median inflation 1 + pi/(2 N_pilot) is removed."""
+    """Stage 2: the pilot-median inflation 1 + pi/(2 N_pilot) is removed."""
 
     dark, _ = _detector()
-    _, variance, _, _, scale = cal._image_dark_statistics(
-        dark, mad_to_sigma=1.4826, pilot_frames=31, offset_stride=8,
-        variance_clip_sigma=6.0, minimum_sigma_adu=0.5)
+    stack = cal._measure_dark_stack("dark", dark, _dark_settings())
+    variance, scale = stack.variance_adu2, stack.scale_adu
     n_pilot = cal._evenly_spaced_indices(dark.shape[0], 31).size
     factor = 1.0 + np.pi / (2.0 * n_pilot)
     assert factor > 1.0
@@ -99,7 +106,7 @@ def test_finite_pilot_factor_is_applied():
 
 
 def test_shot_term_uses_the_diffuse_level_not_the_dark_pedestal():
-    """S1a.16: V^det gains [b_x]_+/g, built from the diffuse photo level.
+    """Stage 4: V^det gains [b_x]_+/g, built from the diffuse photo level.
 
     The dark pedestal is not a photo signal and carries no shot noise. Adding
     it instead inflates the detector variance by roughly PEDESTAL/DIFFUSE.
@@ -158,21 +165,24 @@ def test_exposure_series_recovers_the_fixed_light_level():
     assert np.std(error) < READ_SIGMA, np.std(error)
 
 
-def test_one_exposure_is_enough_and_means_a_zero_background():
+def test_one_exposure_is_enough_where_all_light_grows_with_it():
     dark, sample = _detector()
-    default = ImageCalibrator.fit(dark, sample).correct(sample[3])
-    zero = ImageCalibrator.fit(
-        dark, sample, np.zeros((ROWS, COLUMNS))).correct(sample[3])
-    assert np.array_equal(default, zero)
+    calibration = ImageCalibrator.fit(dark, sample)._calibration
+    background = calibration.background_adu - calibration.dark_master_adu
+    assert not np.any(background)
+    assert np.all(np.abs(calibration.trace_center_rows - TRACE_ROW) <= 1)
 
 
 def test_exposure_series_is_used_and_checked():
     dark, sample = _detector()
     series = _series(np.full((ROWS, COLUMNS), 30.0))
-    fitted = ImageCalibrator.fit(dark, sample, exposure_series=series)
-    given = ImageCalibrator.fit(
-        dark, sample, fit_instrument_background(series))
-    assert np.array_equal(fitted.correct(sample[3]), given.correct(sample[3]))
+    measured = fit_instrument_background(series)
+    assert abs(np.median(measured) - 30.0) < 1.0
+    for options in (dict(exposure_series=series),
+                    dict(instrument_background_adu=measured)):
+        fitted = ImageCalibrator.fit(dark, sample, **options)._calibration
+        assert np.allclose(
+            fitted.background_adu - fitted.dark_master_adu, measured)
     for bad in (
         lambda: ImageCalibrator.fit(
             dark, sample, np.zeros((ROWS, COLUMNS)), exposure_series=series),
@@ -188,7 +198,7 @@ def test_exposure_series_is_used_and_checked():
 
 
 def test_profile_support_respects_the_relative_floor():
-    """S1a.19: rows below 0.002 of the column maximum are discarded."""
+    """Stage 4: rows below 0.002 of the column maximum are discarded."""
 
     dark, sample = _detector()
     calibration = calibrate_image(dark, sample, BACKGROUND)
@@ -204,7 +214,7 @@ def test_profile_support_respects_the_relative_floor():
 
 
 def test_charge_prior_selects_its_component_count():
-    """S1a.6: K is chosen on held-out pixels, not fixed at four."""
+    """Stage 3: K is chosen on held-out pixels, not fixed at four."""
 
     dark, sample = _detector()
     prior = calibrate_image(dark, sample, BACKGROUND).model.particle_prior
@@ -217,7 +227,7 @@ def test_charge_prior_selects_its_component_count():
 
 
 def test_profile_residual_is_zero_for_a_perfect_profile():
-    """S1a.17-18: a frame that is exactly P*S leaves nothing to correct."""
+    """Stage 4: a frame that is exactly P*S leaves nothing to correct."""
 
     dark, sample = _detector()
     calibration = calibrate_image(dark, sample, BACKGROUND)
@@ -234,7 +244,7 @@ def test_profile_residual_is_zero_for_a_perfect_profile():
 
 
 def test_profile_residual_recovers_an_injected_shape_error():
-    """S1a.17-18: a static shape error is measured, not read as charge."""
+    """Stage 4: a static shape error is measured, not read as charge."""
 
     dark, sample = _detector()
     calibration = calibrate_image(dark, sample, BACKGROUND)
@@ -271,26 +281,8 @@ def test_profile_residual_recovers_an_injected_shape_error():
     assert np.allclose(totals[totals > 0], 1.0, atol=1e-9)
 
 
-def test_calibrate_image_ships_the_corrected_profile():
-    """The profile the caller receives is corrected, not the first pass."""
-
-    dark, sample = _detector()
-    calibration = calibrate_image(dark, sample, BACKGROUND)
-    shipped = np.asarray(calibration.model.profile, dtype=float)
-    # Re-measuring on the shipped profile must leave less to correct than a
-    # single uncorrected pass would; at minimum the pipeline must run and
-    # return a normalised profile on a non-empty support.
-    assert np.count_nonzero(shipped) > 0
-    totals = shipped.sum(axis=0)
-    assert np.allclose(totals[totals > 0], 1.0, atol=1e-9)
-    second = cal._profile_residual(
-        sample, np.asarray(calibration.background_adu, dtype=float),
-        calibration.model, gain=GAIN, maximum_frames=25)
-    assert np.all(np.isfinite(second))
-
-
 def test_row_prior_is_gaussian_smoothed_and_bounded():
-    """S1a.2/4: a Gaussian of sigma_pi rows, then the calibrated bounds."""
+    """Stage 3: a Gaussian of sigma_pi rows, then the calibrated bounds."""
 
     dark, sample = _detector()
     prior = calibrate_image(dark, sample, BACKGROUND).model.particle_prior
@@ -298,19 +290,18 @@ def test_row_prior_is_gaussian_smoothed_and_bounded():
     assert np.all(row_probability >= 1.0e-10)
     assert np.all(row_probability <= 0.05)
 
-    # A box of width 9 has an equivalent sigma near 2.6; a Gaussian of 6
-    # is visibly smoother, so the discrete curvature must be smaller.
-    from scipy import ndimage as ndi  # local: only this test needs it
-
-    counts = np.zeros(ROWS)
-    counts[ROWS // 2] = 100.0
-    boxed = ndi.uniform_filter1d(counts, size=9, mode="nearest")
-    gaussed = ndi.gaussian_filter1d(counts, sigma=6.0, mode="nearest")
-    assert np.abs(np.diff(gaussed, 2)).max() < np.abs(np.diff(boxed, 2)).max()
+    # The events cover a few rows each: unsmoothed, the prior would step from
+    # one row to the next by as much as it varies over the detector.
+    largest_step = np.abs(np.diff(row_probability)).max()
+    assert largest_step < 0.2 * np.ptp(row_probability), largest_step
+    cap = 0.5 * row_probability.max()
+    capped = calibrate_image(
+        dark, sample, BACKGROUND, maximum_row_probability=cap)
+    assert capped.model.particle_prior.row_probability.max() <= cap
 
 
 def test_maximum_event_pixels_is_required():
-    """S1c.8: A_max is calibrated, so there is no permissive sentinel."""
+    """Stage 8: A_max is calibrated, so there is no permissive sentinel."""
 
     from racer_raman.image import ParticlePrior
 

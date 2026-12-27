@@ -22,6 +22,8 @@ from scipy.signal import find_peaks, peak_widths
 from scipy.sparse.linalg import spsolve
 from scipy.special import expit, logsumexp
 
+from ._filters import running_median
+
 __all__ = [
     "BayesianSpectrumConfig",
     "HybridSpectrumConfig",
@@ -34,10 +36,13 @@ __all__ = [
 
 @dataclass(frozen=True)
 class BayesianSpectrumConfig:
-    """Settings for empirical-Bayes charge subtraction."""
+    """Settings for empirical-Bayes charge subtraction.
 
-    continuum_penalty: float = 0.0
-    continuum_penalty_order: int = 2
+    The defaults are those of the article.
+    """
+
+    continuum_penalty: float = 0.3
+    continuum_penalty_order: int = 3
     continuum_mask_guard: int = 1
     broad_smoothing_sigma: float = 2.0
     broad_robust_sigma: float = 3.0
@@ -49,20 +54,18 @@ class BayesianSpectrumConfig:
     adjacency_incidence: float = 0.5
     confirmation_threshold: float = 0.5
     report_threshold: float = 0.3
-    subtraction_threshold: float = 0.0
-    local_blend: bool = False
-    local_estimate_sigma: float = 4.0
-    evaluation_residual_sigma: float = 0.0
+    subtraction_threshold: float = 0.5
+    local_blend: bool = True
+    local_estimate_sigma: float = 3.0
+    evaluation_residual_sigma: float = 2.0
     width_run_sigma: float = 1.0
     width_baseline_columns: int = 101
     width_assignment_rel_height: float = 0.95
-    # The supplement describes no width prior on the posterior odds, and the
-    # released hybrid configuration sets this to zero. The class default now
-    # matches it, so nothing the published method does not describe is active
-    # unless a caller asks for it explicitly.
+    # The article describes no width prior on the posterior odds, so there is
+    # none unless a caller asks for it.
     width_penalty_weight: float = 0.0
     maximum_particle_width: float = 13.0
-    limit_accepted_run: bool = False
+    limit_accepted_run: bool = True
     continuum_maximum_particle_width: int = 10
 
     def __post_init__(self) -> None:
@@ -122,43 +125,39 @@ class BayesianSpectrumConfig:
 
 @dataclass(frozen=True)
 class MaskedBaselineConfig:
-    """Settings for the iteratively masked smooth-baseline branch."""
+    """Settings for the iteratively masked smooth-baseline branch.
 
-    penalty: float = 0.01
+    A column above ``threshold_sigma`` noise standard deviations is masked. A
+    column directly beside such a column is masked from ``neighbor_sigma`` on;
+    ``None`` gives every column the same threshold.  The defaults are those of
+    the article.
+    """
+
+    penalty: float = 0.3
     threshold_sigma: float = 5.0
-    penalty_order: int = 2
-    mask_guard: int = 1
+    penalty_order: int = 3
+    mask_guard: int = 0
     maximum_iterations: int = 8
+    neighbor_sigma: float | None = 3.0
 
     def __post_init__(self) -> None:
         if not np.isfinite(self.penalty) or self.penalty <= 0.0:
             raise ValueError("penalty must be finite and positive")
         if not np.isfinite(self.threshold_sigma) or self.threshold_sigma <= 0.0:
             raise ValueError("threshold_sigma must be finite and positive")
+        if self.neighbor_sigma is not None and not (
+            0.0 < self.neighbor_sigma <= self.threshold_sigma
+        ):
+            raise ValueError(
+                "neighbor_sigma (3.0 unless given) must be above 0 and not above "
+                "threshold_sigma; give a lower one, or None for one threshold"
+            )
         if int(self.penalty_order) < 1:
             raise ValueError("penalty_order must be positive")
         if int(self.mask_guard) < 0:
             raise ValueError("mask_guard must be nonnegative")
         if int(self.maximum_iterations) < 1:
             raise ValueError("maximum_iterations must be positive")
-
-
-def _default_hybrid_bayes() -> BayesianSpectrumConfig:
-    return BayesianSpectrumConfig(
-        evaluation_residual_sigma=2.0,
-        subtraction_threshold=0.5,
-        maximum_particle_width=13.0,
-        local_blend=True,
-        limit_accepted_run=True,
-        local_estimate_sigma=3.0,
-        continuum_penalty=0.3,
-        continuum_penalty_order=3,
-        width_penalty_weight=0.0,
-    )
-
-
-def _default_hybrid_masked() -> MaskedBaselineConfig:
-    return MaskedBaselineConfig(penalty=0.1, mask_guard=0)
 
 
 @dataclass(frozen=True)
@@ -169,8 +168,8 @@ class HybridSpectrumConfig:
     band_minimum_width: float = 13.0
     band_minimum_sigma: float = 20.0
     band_median_window: int = 21
-    bayes: BayesianSpectrumConfig = field(default_factory=_default_hybrid_bayes)
-    masked: MaskedBaselineConfig = field(default_factory=_default_hybrid_masked)
+    bayes: BayesianSpectrumConfig = field(default_factory=BayesianSpectrumConfig)
+    masked: MaskedBaselineConfig = field(default_factory=MaskedBaselineConfig)
 
     def __post_init__(self) -> None:
         if not isinstance(self.bayes, BayesianSpectrumConfig):
@@ -333,7 +332,7 @@ def spectral_peak_width(
         raise ValueError("assignment_relative_height must lie in (0, 1]")
 
     size = max(int(baseline_columns) | 1, 3)
-    baseline = ndi.median_filter(values, size=size, mode="nearest")
+    baseline = running_median(values, size)
     feature = values - baseline
     minimum_height = float(threshold_sigma) * np.sqrt(np.median(variance))
     result = np.zeros(values.size, dtype=float)
@@ -774,7 +773,11 @@ def _masked_baseline_despike(
             config.penalty,
             config.penalty_order,
         )
-        updated = (values - baseline) > float(config.threshold_sigma) * deviation
+        residual = values - baseline
+        updated = residual > float(config.threshold_sigma) * deviation
+        if config.neighbor_sigma is not None:
+            beside = ndi.binary_dilation(updated, np.ones(3, dtype=bool))
+            updated |= beside & (residual > float(config.neighbor_sigma) * deviation)
         if np.array_equal(updated, flagged):
             break
         flagged = updated
@@ -797,7 +800,7 @@ def _bright_band_mask(
     config: HybridSpectrumConfig,
 ) -> np.ndarray:
     window = max(int(config.band_median_window) | 1, 3)
-    reference = ndi.median_filter(values, size=window, mode="nearest")
+    reference = running_median(values, window)
     widths = spectral_peak_width(
         reference,
         variance,
