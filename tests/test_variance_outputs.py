@@ -17,8 +17,8 @@ library is sparse it collapses onto one sample and v goes to zero.  On bright
 bands the masked-baseline branch decides by a threshold, so the variance is
 reported as missing.
 
-Images.  The variance belongs to the extracted spectrum and is conditional on
-the pixels accepted as particle charge.
+Images.  The variance belongs to the extracted spectrum and takes the weight of
+each pixel in the final fit as known.
 
 Several tests spy on the internals to prove their fixture reaches the case
 they claim to test (a vetoed probability, a trimmed run, an iteration cap),
@@ -423,10 +423,10 @@ def test_image_info_is_the_extracted_spectrum_and_its_own_variance() -> None:
     assert bool(np.asarray(details["corrected"])[EVENT_COLUMN])
     assert np.array_equal(info.extracted_spectrum_adu, details["spectrum"])
     assert np.array_equal(info.variance_adu2, details["spectrum_variance"])
-    # the pair is not swapped, and the corrected column is not the baseline
+    # the pair is not swapped, and the corrected column is not the plain fit
     assert not np.array_equal(info.variance_adu2, info.extracted_spectrum_adu)
-    baseline = np.asarray(details["baseline_solve"]["variance"], dtype=float)
-    assert info.variance_adu2[EVENT_COLUMN] != baseline[EVENT_COLUMN]
+    plain = np.asarray(details["uncorrected"]["variance"], dtype=float)
+    assert info.variance_adu2[EVENT_COLUMN] != plain[EVENT_COLUMN]
     assert info.variance_adu2[EVENT_COLUMN] > clean_info.variance_adu2[EVENT_COLUMN]
     elsewhere = np.ones(IMAGE_COLUMNS, dtype=bool)
     elsewhere[EVENT_COLUMN - 2:EVENT_COLUMN + 3] = False

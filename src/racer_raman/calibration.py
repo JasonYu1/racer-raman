@@ -52,6 +52,17 @@ _IMAGE_FRAME_BATCH = 12
 # them.
 _RELIABLE_DARK_EVENTS = 100
 
+# More connected pixels than a particle leaves: the largest event of the article
+# covers about 260.
+_LARGER_THAN_A_PARTICLE = 1000
+
+# An average event of the article has this many pixels directly beside one of
+# its pixels, its own among them.
+_ARTICLE_NEIGHBORS_PER_EVENT = 20.0
+
+# Gain of the camera of the article, in electrons per ADU.
+_ARTICLE_GAIN_E_PER_ADU = 0.7
+
 
 @dataclass(frozen=True)
 class ImageCalibration:
@@ -422,16 +433,20 @@ def _grid_offsets(
 class _DarkEvents:
     """Per-pixel event catalogue from one closed-shutter stack.
 
-    Every field except ``size`` is one entry per event pixel; ``size`` is one
-    entry per connected component.
+    Every field is one entry per event pixel, except ``size`` and ``places``,
+    which are one entry per connected component.  ``beside`` marks the event
+    pixels that lie directly above, below, left or right of another one, and
+    ``places`` counts all detector pixels that do, hit or not.
     """
 
     charge_adu: np.ndarray
     zscore: np.ndarray
     row: np.ndarray
+    beside: np.ndarray
     frame: np.ndarray
     at_ceiling: np.ndarray
     size: np.ndarray
+    places: np.ndarray
 
 
 @dataclass(frozen=True)
@@ -515,7 +530,7 @@ def _measure_dark_stack(
     offsets = np.empty(n_frames, dtype=np.float64)
     square_sum = np.zeros(master.shape, dtype=np.float64)
     retained = np.zeros(master.shape, dtype=np.int64)
-    catalogue: list[tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]] = []
+    catalogue: list[tuple[tuple[Any, ...], int]] = []
     for start in range(0, n_frames, _IMAGE_FRAME_BATCH):
         batch = _read_images(
             name, frames_adu, slice(start, min(start + _IMAGE_FRAME_BATCH, n_frames))
@@ -528,7 +543,7 @@ def _measure_dark_stack(
             retained += inlier
             square_sum += np.where(inlier, np.square(residual), 0.0)
             catalogue.extend(
-                (*event, start + position)
+                (event, start + position)
                 for event in _frame_events(frame, residual, scale, settings)
             )
 
@@ -556,13 +571,24 @@ def _measure_dark_stack(
     )
 
 
+def _directly_beside(hit: np.ndarray) -> np.ndarray:
+    """Pixels directly above, below, left or right of a hit pixel."""
+
+    beside = np.zeros_like(hit)
+    beside[1:] |= hit[:-1]
+    beside[:-1] |= hit[1:]
+    beside[:, 1:] |= hit[:, :-1]
+    beside[:, :-1] |= hit[:, 1:]
+    return beside
+
+
 def _frame_events(
     frame_adu: np.ndarray,
     residual_adu: np.ndarray,
     scale_adu: np.ndarray,
     settings: _DarkSettings,
-) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, bool]]:
-    """Charges, z-scores and rows of each event in one dark frame.
+) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, int]]:
+    """Each event in one dark frame, as ``_DarkEvents`` lists them.
 
     An event is a connected group of pixels above the growth threshold that
     holds at least one pixel above the seed threshold.
@@ -579,22 +605,36 @@ def _frame_events(
     boxes = ndi.find_objects(labels)
     events = []
     for label in np.unique(labels[seed]):
-        box = boxes[int(label) - 1]
-        rows, columns = np.nonzero(labels[box] == label)
+        # The event with the pixels around it, as far as the detector reaches.
+        box = tuple(
+            slice(max(0, part.start - 1), min(size, part.stop + 1))
+            for part, size in zip(boxes[int(label) - 1], labels.shape, strict=True)
+        )
+        hit = labels[box] == label
+        beside = _directly_beside(hit)
+        rows, columns = np.nonzero(hit)
         rows = rows + box[0].start
         columns = columns + box[1].start
         # The charge of an event that reached the end of the converter's
         # range is a lower bound, not a measurement.
         at_ceiling = bool(np.max(frame_adu[rows, columns]) >= settings.ceiling_adu)
         events.append(
-            (residual_adu[rows, columns], zscore[rows, columns], rows, at_ceiling)
+            (
+                residual_adu[rows, columns],
+                zscore[rows, columns],
+                rows,
+                beside[hit],
+                at_ceiling,
+                int(np.count_nonzero(beside)),
+            )
         )
     return events
 
 
-def _event_catalogue(
-    events: list[tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]],
-) -> _DarkEvents:
+def _event_catalogue(found: list[tuple[tuple[Any, ...], int]]) -> _DarkEvents:
+    """The events of a stack, each given with the frame that holds it."""
+
+    events = [event for event, _ in found]
     sizes = np.asarray([event[0].size for event in events], dtype=np.int32)
 
     def joined(part: int) -> np.ndarray:
@@ -606,19 +646,47 @@ def _event_catalogue(
         charge_adu=joined(0).astype(np.float64),
         zscore=joined(1).astype(np.float64),
         row=joined(2).astype(np.int32),
+        beside=joined(3).astype(bool),
         frame=np.repeat(
-            np.asarray([event[4] for event in events], dtype=np.int32), sizes
+            np.asarray([frame for _, frame in found], dtype=np.int32), sizes
         ),
         at_ceiling=np.repeat(
-            np.asarray([event[3] for event in events], dtype=bool), sizes
+            np.asarray([event[4] for event in events], dtype=bool), sizes
         ),
         size=sizes,
+        places=np.asarray([event[5] for event in events], dtype=np.int64),
     )
+
+
+def _measured_neighbors(
+    stacks: list[_DarkStack], *, gain: float
+) -> tuple[float, float]:
+    """How often a pixel directly beside a hit one is hit, and its mean charge.
+
+    One average event of the article is counted along with those found, so
+    that a stack with very few events still gives a usable share and mean.
+    """
+
+    places = _ARTICLE_NEIGHBORS_PER_EVENT
+    hits = places * ParticlePrior.neighbor_probability
+    charge = hits * ParticlePrior.neighbor_mean_charge_adu
+    charge *= _ARTICLE_GAIN_E_PER_ADU / gain
+    measured = hits
+    for stack in stacks:
+        events = stack.events
+        places += float(events.places.sum())
+        hits += float(np.count_nonzero(events.beside))
+        # A charge at the end of the converter's range is a lower bound.
+        usable = events.beside & ~events.at_ceiling & (events.charge_adu > 0.0)
+        charge += float(events.charge_adu[usable].sum())
+        measured += float(np.count_nonzero(usable))
+    return hits / places, charge / measured
 
 
 def _pooled_particle_prior(
     stacks: list[_DarkStack],
     *,
+    gain: float,
     row_smoothing_sigma: float,
     probability_floor: float,
     probability_cap: float,
@@ -629,9 +697,10 @@ def _pooled_particle_prior(
     """Stage 3 of Algorithm S1: how often events occur, their size and charge.
 
     The first stack is the one at the exposure in use.  A particle deposits
-    its charge at once, so the charges, the largest event and the spread over
-    the rows come from the events of all stacks together.  How often a pixel
-    is hit grows with the exposure and is measured in the first stack.
+    its charge at once, so the charges, the largest event, the pixels beside a
+    hit pixel and the spread over the rows come from the events of all stacks
+    together.  How often a pixel is hit grows with the exposure and is measured
+    in the first stack.
     """
 
     n_rows, n_columns = stacks[0].master_adu.shape
@@ -682,11 +751,14 @@ def _pooled_particle_prior(
     # Without the upper bound a row of hot pixels or a light leak could drive
     # the prior of a row arbitrarily close to one.
     row_probability = np.clip(row_probability, probability_floor, probability_cap)
+    neighbor_probability, neighbor_charge = _measured_neighbors(stacks, gain=gain)
     prior = ParticlePrior(
         row_probability=row_probability,
         amplitude_scales_adu=np.asarray(prior_fit["scales_adu"], dtype=np.float64),
         amplitude_weights=np.asarray(prior_fit["weights"], dtype=np.float64),
         maximum_event_pixels=int(np.max(sizes)),
+        neighbor_probability=neighbor_probability,
+        neighbor_mean_charge_adu=neighbor_charge,
     )
     return prior, int(sizes.size), int(sizes.sum())
 
@@ -859,7 +931,8 @@ def calibrate_image(
 
     ``other_dark_frames_adu`` are closed-shutter stacks at other exposures.
     Their events are pooled with those of ``dark_frames_adu`` for the size
-    and the charge of events.
+    and the charge of events, and for how often a pixel directly beside a hit
+    pixel is hit as well.
 
     ``trace_center_rows`` gives the center of the lit rows in each column, for
     a caller who has located it otherwise, such as with a white-light source
@@ -977,14 +1050,32 @@ def calibrate_image(
         ceiling_adu=ceiling,
     )
     own_dark = _measure_dark_stack("dark_frames_adu", dark, settings)
+    dark_stacks = [
+        own_dark,
+        *(
+            _measure_dark_stack("other_dark_frames_adu", frames, settings)
+            for frames in other_dark
+        ),
+    ]
+    for position, stack in enumerate(dark_stacks):
+        size = np.repeat(stack.events.size, stack.events.size)
+        lit = np.unique(stack.events.frame[size > _LARGER_THAN_A_PARTICLE])
+        if lit.size:
+            which = (
+                "the closed-shutter stack at the exposure in use"
+                if position == 0
+                else f"closed-shutter stack {position} of the other exposures"
+            )
+            _warn_caller(
+                f"more than {_LARGER_THAN_A_PARTICLE} connected bright pixels, "
+                "too many for one particle and so probably light, lie in "
+                f"{lit.size} of the {stack.n_frames} frames of {which}, first "
+                f"in frame {lit[0]} (counted from 0). Leave such frames out: "
+                "they spoil the calibration"
+            )
     particle_prior, n_events, n_event_pixels = _pooled_particle_prior(
-        [
-            own_dark,
-            *(
-                _measure_dark_stack("other_dark_frames_adu", frames, settings)
-                for frames in other_dark
-            ),
-        ],
+        dark_stacks,
+        gain=gain,
         row_smoothing_sigma=row_sigma,
         probability_floor=probability_floor,
         probability_cap=probability_cap,

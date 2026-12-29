@@ -24,12 +24,23 @@ _LOG_2PI = float(np.log(2.0 * np.pi))
 
 @dataclass(frozen=True)
 class ParticlePrior:
-    """Particle incidence, charge mixture, and morphology from dark frames."""
+    """Particle incidence, charge mixture, and morphology from dark frames.
+
+    ``neighbor_probability`` is the share of the pixels directly above, below,
+    left or right of a hit pixel that are hit as well, and
+    ``neighbor_mean_charge_adu`` the mean charge of those that are.
+    ``calibrate_image`` measures both, and counts one average event of the
+    article along with those it finds, so that a few events still give usable
+    values.  The defaults are the values of the article, whose camera has a
+    gain of 0.7 electrons per ADU.
+    """
 
     row_probability: np.ndarray
     amplitude_scales_adu: np.ndarray
     amplitude_weights: np.ndarray
     maximum_event_pixels: int
+    neighbor_probability: float = 0.39
+    neighbor_mean_charge_adu: float = 1662.0
 
     def __post_init__(self) -> None:
         row_probability = np.array(self.row_probability, dtype=np.float64, copy=True)
@@ -74,6 +85,12 @@ class ParticlePrior:
                 raise ValueError(
                     "maximum_event_pixels must be a positive integer or None"
                 )
+        neighbor_probability = float(self.neighbor_probability)
+        if not 0.0 < neighbor_probability < 1.0:
+            raise ValueError("neighbor_probability must lie in (0, 1)")
+        neighbor_charge = float(self.neighbor_mean_charge_adu)
+        if not np.isfinite(neighbor_charge) or neighbor_charge <= 0.0:
+            raise ValueError("neighbor_mean_charge_adu must be finite and positive")
         row_probability.setflags(write=False)
         scales.setflags(write=False)
         normalized_weights = weights / weights.sum()
@@ -82,6 +99,8 @@ class ParticlePrior:
         object.__setattr__(self, "amplitude_scales_adu", scales)
         object.__setattr__(self, "amplitude_weights", normalized_weights)
         object.__setattr__(self, "maximum_event_pixels", maximum_pixels)
+        object.__setattr__(self, "neighbor_probability", neighbor_probability)
+        object.__setattr__(self, "neighbor_mean_charge_adu", neighbor_charge)
 
 
 @dataclass(frozen=True)
@@ -218,10 +237,8 @@ class ImageConfig:
     use_diagonal_connectivity: bool = True
     maximum_component_width_columns: int = 40
     uncertainty_inflation: float = 1.0
-    halo_radius: int = 1
-    halo_residual_z: float = 0.0
-    halo_conditional_prior: float = 0.0875
-    halo_report_probability: float = 0.5
+    neighbor_rounds: int = 3
+    neighbor_detection_probability: float = 0.5
 
     def validate(self) -> None:
         positive = (
@@ -261,6 +278,7 @@ class ImageConfig:
             "poisson_maximum_terms",
             "poisson_chunk_pixels",
             "maximum_component_width_columns",
+            "neighbor_rounds",
         ):
             if int(getattr(self, name)) < 1:
                 raise ValueError(f"{name} must be positive")
@@ -270,14 +288,8 @@ class ImageConfig:
             raise ValueError("ring radii must be positive")
         if any(int(value) < 1 for value in self.ring_minimum_counts):
             raise ValueError("ring minimum counts must be positive")
-        if int(self.halo_radius) < 0:
-            raise ValueError("halo_radius must be a nonnegative integer")
-        if not np.isfinite(self.halo_residual_z):
-            raise ValueError("halo_residual_z must be finite")
-        if not 0 <= float(self.halo_conditional_prior) < 1:
-            raise ValueError("halo_conditional_prior must lie in [0, 1)")
-        if not 0 < float(self.halo_report_probability) <= 1:
-            raise ValueError("halo_report_probability must lie in (0, 1]")
+        if not 0 < float(self.neighbor_detection_probability) <= 1:
+            raise ValueError("neighbor_detection_probability must lie in (0, 1]")
 
 
 def build_image_model(
@@ -582,17 +594,15 @@ def _event_evidence(
     optical_mean: np.ndarray,
     detector_variance: np.ndarray,
     event_probability_prior: np.ndarray,
-    particle_prior: ParticlePrior,
+    scales: np.ndarray,
+    weights: np.ndarray,
     config: ImageConfig,
 ) -> Mapping[str, np.ndarray]:
     expected_electrons = float(config.gain_e_per_adu) * np.clip(optical_mean, 0.0, None)
     exact = expected_electrons < float(config.gaussian_minimum_expected_electrons)
     probability = np.zeros_like(signal_support, dtype=np.float64)
     charge = np.zeros_like(signal_support, dtype=np.float64)
-    components = np.zeros(
-        (particle_prior.amplitude_scales_adu.size, signal_support.size),
-        dtype=np.float64,
-    )
+    components = np.zeros((scales.size, signal_support.size), dtype=np.float64)
     if np.any(~exact):
         variance = detector_variance[~exact] + np.clip(
             optical_mean[~exact], 0.0, None
@@ -601,8 +611,8 @@ def _event_evidence(
             residual=signal_support[~exact] - optical_mean[~exact],
             sigma=np.sqrt(variance),
             event_probability_prior=event_probability_prior[~exact],
-            scales=particle_prior.amplitude_scales_adu,
-            weights=particle_prior.amplitude_weights,
+            scales=scales,
+            weights=weights,
         )
         probability[~exact], charge[~exact], components[:, ~exact] = gaussian
     if np.any(exact):
@@ -611,8 +621,8 @@ def _event_evidence(
             expected_signal_adu=optical_mean[exact],
             detector_sigma_adu=np.sqrt(detector_variance[exact]),
             event_probability_prior=event_probability_prior[exact],
-            scales=particle_prior.amplitude_scales_adu,
-            weights=particle_prior.amplitude_weights,
+            scales=scales,
+            weights=weights,
             config=config,
         )
         probability[exact], charge[exact], components[:, exact] = low_count
@@ -647,6 +657,7 @@ def _solve_spectrum_update(
     prior_precision: np.ndarray,
     denominator_fraction: float,
     n_columns: int,
+    cut_at_zero: bool = True,
 ) -> Mapping[str, np.ndarray]:
     valid = np.asarray(available, dtype=bool)
     clean_probability = np.where(valid, np.clip(clean_weight, 0.0, 1.0), 0.0)
@@ -684,15 +695,14 @@ def _solve_spectrum_update(
         & (nominal_precision > 0)
         & (denominator > float(denominator_fraction) * nominal_precision)
     )
-    spectrum = np.maximum(
-        0.0,
-        np.divide(
-            data_rhs + prior_precision * prior_mean,
-            denominator,
-            out=np.zeros(n_columns, dtype=np.float64),
-            where=usable,
-        ),
+    spectrum = np.divide(
+        data_rhs + prior_precision * prior_mean,
+        denominator,
+        out=np.zeros(n_columns, dtype=np.float64),
+        where=usable,
     )
+    if cut_at_zero:
+        spectrum = np.maximum(0.0, spectrum)
     information_fraction = np.divide(
         data_precision,
         nominal_precision,
@@ -854,10 +864,27 @@ def _base_inference(
         )
         baseline_spectrum = np.asarray(result["spectrum"], dtype=np.float64)
 
-    # A column that is never corrected returns the baseline extraction, so
-    # its reported uncertainty has to come from the baseline solve. The
-    # evidence loop below rebinds `result`, so capture it here.
-    baseline_solve = result
+    # What a column returns that is not corrected, and the variance of that.
+    # The inference below works with a spectrum cut at zero; what is returned
+    # is not cut, and a negative value counts as zero only in its noise.
+    uncut = _solve_spectrum_update(
+        signal_support=signal_support,
+        profile=profile,
+        support_x=x,
+        variance=np.asarray(model.support_detector_variance_adu2, dtype=np.float64),
+        clean_weight=np.ones_like(profile),
+        expected_charge=np.zeros_like(profile),
+        available=available,
+        prior_mean=prior_mean,
+        prior_precision=prior_precision,
+        denominator_fraction=config.denominator_fraction,
+        n_columns=n_columns,
+        cut_at_zero=False,
+    )
+    uncorrected = {
+        name: np.where(baseline_spectrum > 0.0, result[name], uncut[name])
+        for name in ("spectrum", "variance")
+    }
 
     spectrum = baseline_spectrum.copy()
     event_probability = np.zeros_like(profile)
@@ -882,7 +909,8 @@ def _base_inference(
             optical_mean=optical_mean,
             detector_variance=model.support_detector_variance_adu2,
             event_probability_prior=model.support_event_probability,
-            particle_prior=model.particle_prior,
+            scales=model.particle_prior.amplitude_scales_adu,
+            weights=model.particle_prior.amplitude_weights,
             config=config,
         )
         event_probability = np.asarray(evidence["event_probability"])
@@ -943,7 +971,7 @@ def _base_inference(
         "prior_mean": prior_mean,
         "prior_precision": prior_precision,
         "baseline_spectrum": baseline_spectrum,
-        "baseline_solve": baseline_solve,
+        "uncorrected": uncorrected,
         "provisional_spectrum": provisional,
         "event_probability": event_probability,
         "expected_charge": expected_charge,
@@ -1078,6 +1106,96 @@ def _multiscale_curvature(
     }
 
 
+def _refit_with_neighbors(
+    base: Mapping[str, object],
+    core: np.ndarray,
+    excluded_columns: np.ndarray,
+    model: ImageModel,
+    config: ImageConfig,
+) -> Mapping[str, np.ndarray]:
+    """Stages 9 and 10 of Algorithm S1: the pixels beside an event, the refit.
+
+    ``core`` marks the accepted event pixels.  The usable pixels directly
+    above, below, left and right of them are judged again, with the share and
+    the mean charge that such pixels had in the closed-shutter frames.  In
+    each round the neighbors are judged against the current spectrum and every
+    column is then fitted again, without the core and without a cut at zero.
+    ``excluded_columns`` receive no correction, so no neighbor is judged there.
+    """
+
+    y = np.asarray(model.support_y, dtype=np.int64)
+    x = np.asarray(model.support_x, dtype=np.int64)
+    profile = np.asarray(base["profile_support"], dtype=np.float64)
+    signal = np.asarray(base["signal_support"], dtype=np.float64)
+    available = np.asarray(base["available_support"], dtype=bool)
+    detector_variance = np.asarray(
+        model.support_detector_variance_adu2, dtype=np.float64
+    )
+    share = float(model.particle_prior.neighbor_probability)
+    mean_charge = float(model.particle_prior.neighbor_mean_charge_adu)
+
+    core_image = np.zeros(model.profile.shape, dtype=bool)
+    core_image[y, x] = core
+    beside = ndi.binary_dilation(
+        core_image, structure=ndi.generate_binary_structure(2, 1)
+    )
+    neighbors = beside[y, x] & ~core & available & ~excluded_columns[x]
+
+    probability = np.array(base["event_probability"], dtype=np.float64)
+    expected_charge = np.array(base["expected_charge"], dtype=np.float64)
+    probability[core] = 1.0
+    expected_charge[core] = 0.0
+
+    def judge(pixels: np.ndarray, spectrum: np.ndarray) -> None:
+        index = np.flatnonzero(pixels)
+        evidence = _event_evidence(
+            signal_support=signal[index],
+            optical_mean=profile[index] * spectrum[x[index]],
+            detector_variance=detector_variance[index],
+            event_probability_prior=np.full(index.size, share),
+            scales=np.array([mean_charge]),
+            weights=np.ones(1),
+            config=config,
+        )
+        finite = np.asarray(evidence["finite"], dtype=bool)
+        probability[index[finite]] = evidence["event_probability"][finite]
+        expected_charge[index[finite]] = evidence["expected_charge"][finite]
+
+    def fitted(spectrum: np.ndarray) -> Mapping[str, np.ndarray]:
+        noise = np.clip(profile * spectrum[x], 0.0, None) / float(
+            config.gain_e_per_adu
+        )
+        return _solve_spectrum_update(
+            signal_support=signal,
+            profile=profile,
+            support_x=x,
+            variance=detector_variance + noise,
+            clean_weight=1.0 - probability,
+            expected_charge=expected_charge,
+            available=available,
+            prior_mean=np.asarray(base["prior_mean"], dtype=np.float64),
+            prior_precision=np.asarray(base["prior_precision"], dtype=np.float64),
+            denominator_fraction=config.denominator_fraction,
+            n_columns=model.profile.shape[1],
+            cut_at_zero=False,
+        )
+
+    spectrum = np.asarray(base["solve"]["spectrum"], dtype=np.float64)
+    for _ in range(int(config.neighbor_rounds)):
+        judge(neighbors, spectrum)
+        spectrum = np.asarray(fitted(spectrum)["spectrum"], dtype=np.float64)
+    # The variance and the information left belong to the noise at the final
+    # spectrum.  The core is judged last: it had no part in the fit.
+    refit = {**fitted(spectrum), "spectrum": spectrum}
+    judge(core, spectrum)
+    return {
+        **refit,
+        "neighbor_support": neighbors,
+        "event_probability": probability,
+        "expected_charge": expected_charge,
+    }
+
+
 def _profile_extract(
     frame: np.ndarray,
     background: np.ndarray,
@@ -1173,97 +1291,20 @@ def _profile_extract(
 
     abstain |= np.any(out_of_model_image, axis=0) & ~invalid
     accepted_support = accepted_image[model.support_y, model.support_x]
-    accepted_support &= ~abstain[x]
-    probability = np.asarray(base["event_probability"], dtype=np.float64).copy()
-    expected_charge = np.asarray(base["expected_charge"], dtype=np.float64).copy()
 
-    halo_image = np.zeros_like(accepted_image)
-    if int(config.halo_radius) > 0 and np.any(accepted_image):
-        dilated = accepted_image.copy()
-        for _ in range(int(config.halo_radius)):
-            dilated = ndi.binary_dilation(dilated, structure=structure)
-        halo_image = dilated & ~accepted_image
-    halo_support = halo_image[model.support_y, model.support_x]
-    halo_support &= (
-        np.asarray(base["available_support"], dtype=bool)
-        & ~abstain[x]
-        & np.isfinite(residual_z)
-        & (residual_z > float(config.halo_residual_z))
+    refit = _refit_with_neighbors(
+        base, accepted_support, abstain | invalid, model, config
     )
-    if np.any(halo_support):
-        conditional = np.asarray(
-            model.support_event_probability, dtype=np.float64
-        ).copy()
-        conditional[halo_support] = np.maximum(
-            conditional[halo_support], float(config.halo_conditional_prior)
-        )
-        revised = _event_evidence(
-            signal_support=np.asarray(base["signal_support"], dtype=np.float64),
-            optical_mean=np.asarray(base["profile_support"], dtype=np.float64)
-            * np.asarray(base["solve"]["spectrum"], dtype=np.float64)[x],
-            detector_variance=model.support_detector_variance_adu2,
-            event_probability_prior=conditional,
-            particle_prior=model.particle_prior,
-            config=config,
-        )
-        update = halo_support & np.asarray(revised["finite"], dtype=bool)
-        probability = np.where(
-            update, np.asarray(revised["event_probability"], dtype=float), probability
-        )
-        expected_charge = np.where(
-            update, np.asarray(revised["expected_charge"], dtype=float), expected_charge
-        )
-
-    clean_weight = 1.0 - probability
-    clean_weight[accepted_support] = 0.0
-    refit = _solve_spectrum_update(
-        signal_support=np.asarray(base["signal_support"], dtype=float),
-        profile=np.asarray(base["profile_support"], dtype=float),
-        support_x=x,
-        variance=np.asarray(base["variance_support"], dtype=float),
-        clean_weight=clean_weight,
-        expected_charge=expected_charge,
-        available=np.asarray(base["available_support"], dtype=bool),
-        prior_mean=np.asarray(base["prior_mean"], dtype=float),
-        prior_precision=np.asarray(base["prior_precision"], dtype=float),
-        denominator_fraction=config.denominator_fraction,
-        n_columns=n_columns,
-    )
-
-    if np.any(accepted_support):
-        target = accepted_support | halo_support
-        conditional = np.asarray(
-            model.support_event_probability, dtype=np.float64
-        ).copy()
-        conditional[target] = np.maximum(
-            conditional[target], float(config.halo_conditional_prior)
-        )
-        revised = _event_evidence(
-            signal_support=np.asarray(base["signal_support"], dtype=np.float64),
-            optical_mean=np.asarray(base["profile_support"], dtype=np.float64)
-            * np.asarray(refit["spectrum"], dtype=np.float64)[x],
-            detector_variance=model.support_detector_variance_adu2,
-            event_probability_prior=conditional,
-            particle_prior=model.particle_prior,
-            config=config,
-        )
-        update = target & np.asarray(revised["finite"], dtype=bool)
-        probability = np.where(
-            update, np.asarray(revised["event_probability"], dtype=float), probability
-        )
-        expected_charge = np.where(
-            update, np.asarray(revised["expected_charge"], dtype=float), expected_charge
-        )
-
-    # A halo pixel that is more likely than not part of the event is reported too,
-    # and a column that holds only such pixels also receives the refit.
-    detected_support = accepted_support.copy()
-    accepted_support = accepted_support | (
-        halo_support & (probability >= float(config.halo_report_probability))
+    probability = refit["event_probability"]
+    # A neighbor that is more likely than not part of the event is detected
+    # too, and a column that holds only such pixels also receives the refit.
+    detected_support = accepted_support | (
+        refit["neighbor_support"]
+        & (probability >= float(config.neighbor_detection_probability))
     )
 
     corrected = np.zeros(n_columns, dtype=bool)
-    np.logical_or.at(corrected, x, accepted_support)
+    np.logical_or.at(corrected, x, detected_support)
     refit_ok = (
         np.asarray(refit["usable"], dtype=bool)
         & (
@@ -1281,25 +1322,29 @@ def _profile_extract(
     states = _column_state_masks(
         invalid=invalid, abstained=abstain, corrected=corrected
     )
-    baseline = np.asarray(base["baseline_spectrum"], dtype=float)
-    spectrum = baseline.copy()
+    uncorrected = base["uncorrected"]
+    spectrum = np.array(uncorrected["spectrum"], dtype=float)
     spectrum[corrected] = np.asarray(refit["spectrum"], dtype=float)[corrected]
     spectrum_variance = np.full(n_columns, np.inf, dtype=float)
-    baseline_variance = np.asarray(base["baseline_solve"]["variance"], dtype=float)
-    spectrum_variance[states["unchanged"]] = baseline_variance[states["unchanged"]]
+    spectrum_variance[states["unchanged"]] = uncorrected["variance"][
+        states["unchanged"]
+    ]
     spectrum_variance[corrected] = (
         np.asarray(refit["variance"], dtype=float)[corrected]
         * float(config.uncertainty_inflation) ** 2
     )
     accepted_support &= corrected[x]
+    detected_support &= corrected[x]
     return {
         **base,
         **states,
         "spectrum": spectrum,
         "spectrum_variance": spectrum_variance,
+        # the accepted event pixels, and these with the likely ones beside them,
+        # in corrected columns only
         "accepted_support": accepted_support,
         "detected_support": detected_support,
-        "halo_support": halo_support,
+        "neighbor_support": refit["neighbor_support"],
         "out_of_model_support": out_of_model_image[model.support_y, model.support_x],
         "self_excluded_residual_z": residual_z,
         "curvature_score": curvature_score,
@@ -1307,7 +1352,7 @@ def _profile_extract(
         "center_coverage": center_coverage,
         "seed_support": seed_support,
         "event_probability": probability,
-        "expected_charge": expected_charge,
+        "expected_charge": refit["expected_charge"],
         "refit": refit,
         "configuration_sha256": _config_fingerprint(config),
     }
@@ -1322,13 +1367,19 @@ def clean_image(
     repair: str = "model",
     return_details: bool = False,
 ) -> np.ndarray | tuple[np.ndarray, Mapping[str, object]]:
-    """Remove accepted cosmic-ray charge from one calibrated detector image.
+    """Remove detected cosmic-ray charge from one calibrated detector image.
 
     ``background`` is the per-pixel dark plus instrumental background map.
-    ``repair='model'`` replaces accepted event pixels with the clean profile
-    refit. ``repair='subtract'`` subtracts posterior expected charge instead.
+    With ``repair='model'`` the detected pixels take the clean profile refit,
+    and every other lit pixel of a corrected column loses the small charge
+    expected in it. ``repair='subtract'`` subtracts the expected charge from
+    all of them.
     Abstained, unsupported, and uncorrected columns remain unchanged. Image and
     background arrays must contain only finite values.
+
+    In the details, ``detected_support`` marks the detected pixels, and
+    ``accepted_support`` these without the likely ones beside an event, in the
+    order of ``model.support_y`` and ``model.support_x``.
     """
 
     if repair not in {"model", "subtract"}:
@@ -1360,7 +1411,7 @@ def clean_image(
     x = np.asarray(model.support_x, dtype=np.int64)
     corrected_columns = np.asarray(result["corrected"], dtype=bool)
     expected_charge = np.asarray(result["expected_charge"], dtype=np.float64)
-    accepted = np.asarray(result["accepted_support"], dtype=bool)
+    detected = np.asarray(result["detected_support"], dtype=bool)
     event_charge = np.where(
         corrected_columns[x] & np.isfinite(expected_charge), expected_charge, 0.0
     )
@@ -1373,7 +1424,7 @@ def clean_image(
             background[y, x]
             + np.asarray(model.support_profile, dtype=np.float64) * spectrum[x]
         )
-        replace = accepted & np.isfinite(fitted)
+        replace = detected & np.isfinite(fitted)
         cleaned[y[replace], x[replace]] = fitted[replace]
 
     if not return_details:

@@ -13,6 +13,8 @@ that light is brighter than the sample's.
 """
 from __future__ import annotations
 
+import dataclasses
+import pickle
 import sys
 import traceback
 import warnings
@@ -27,6 +29,7 @@ from racer_raman import (  # noqa: E402
     ImageCalibrator,
     ImageConfig,
     calibrate_image,
+    clean_image,
     fit_instrument_background,
     locate_trace,
 )
@@ -473,6 +476,20 @@ def test_events_of_all_exposures_are_pooled_but_not_their_rate() -> None:
     assert not np.array_equal(
         pooled.amplitude_scales_adu, alone.amplitude_scales_adu
     )
+    # the pixels directly beside a hit one are pooled too, and one average event
+    # of the article is added
+    events = [
+        cal._measure_dark_stack("dark", closed, settings).events
+        for closed, _ in series.values()
+    ]
+    charges = np.concatenate([each.charge_adu[each.beside] for each in events])
+    places = 20.0 + sum(int(each.places.sum()) for each in events)
+    assert len(charges) > 100
+    assert np.isclose(pooled.neighbor_probability, (7.8 + len(charges)) / places)
+    assert np.isclose(
+        pooled.neighbor_mean_charge_adu,
+        (7.8 * 1662.0 + charges.sum()) / (7.8 + len(charges)),
+    )
 
 
 def _warnings_from(function, *arguments, **options) -> str:
@@ -659,6 +676,33 @@ def test_the_lit_rows_are_found_in_a_region_of_few_columns() -> None:
         assert np.all(np.abs(rows - CENTER[:columns]) <= 1.5), columns
 
 
+def test_light_in_closed_shutter_frames_gives_a_warning() -> None:
+    """In the stack at the exposure in use, and in one of the others."""
+
+    closed, opened, _ = _stacks(500)
+    other = _stacks(100)[0][:20]
+    lit, large = np.zeros_like(closed), np.zeros_like(closed)
+    # not among the frames that are read first
+    lit[[14, 17], 10:50, 20:60] = 60.0
+    # an event as large as the largest of the article
+    large[16, 40:52, 100:122] = 900.0
+
+    def said(own_dark: np.ndarray, other_dark: np.ndarray) -> str:
+        return _warnings_from(
+            calibrate_image, own_dark, opened, np.zeros((ROWS, COLUMNS)),
+            other_dark_frames_adu=[other_dark])
+
+    assert "probably light" not in said(closed + large, other)
+    for stack, message in (
+        (f"{FRAMES} frames of the closed-shutter stack at the exposure in use",
+         said(closed + lit, other)),
+        ("20 frames of closed-shutter stack 1 of the other exposures",
+         said(closed, other + lit[:20])),
+    ):
+        expected = f"probably light, lie in 2 of the {stack}, first in frame 14 ("
+        assert expected in message, message
+
+
 def test_a_running_median_wider_than_its_line_is_right() -> None:
     """SciPy 1.15 gives zeros where half the width exceeds the line."""
 
@@ -710,6 +754,31 @@ def test_an_event_on_the_lit_rows_is_removed() -> None:
     changed = info.corrected_mask
     assert changed[row, column - 1 : column + 2].all()
     assert not changed[:, 80:].any()
+
+
+def test_a_calibrator_saved_by_an_earlier_version_still_works() -> None:
+    """It lacks the names that came later and gets the values of the article."""
+
+    closed, opened, _ = _stacks(500)
+    frame = np.array(opened[7], dtype=float)
+    frame[int(round(CENTER[60])), 59:62] += (30.0, 3000.0, 30.0)
+    fitted = ImageCalibrator.fit(closed, opened)
+    model = fitted._calibration.model
+    article = dataclasses.replace(
+        model.particle_prior,
+        neighbor_probability=0.39, neighbor_mean_charge_adu=1662.0)
+    expected = clean_image(
+        frame, fitted._calibration.background_adu,
+        dataclasses.replace(model, particle_prior=article))
+    assert not np.array_equal(fitted.correct(frame), expected)
+    for saved in (model.particle_prior, fitted._config):
+        for name in list(vars(saved)):
+            if name.startswith("neighbor_"):
+                del vars(saved)[name]
+    loaded = pickle.loads(pickle.dumps(fitted))
+    corrected, info = loaded.correct(frame, return_info=True)
+    assert info.corrected_mask[:, 60].any()
+    assert np.array_equal(corrected, expected)
 
 
 def main() -> int:

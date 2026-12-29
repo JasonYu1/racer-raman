@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 
 from .calibration import (
+    _ARTICLE_GAIN_E_PER_ADU,
     EventRate,
     ImageCalibration,
     ProjectedEvents,
@@ -27,8 +28,6 @@ from .spectrum import HybridSpectrumConfig, clean_spectrum
 
 __all__ = ["CorrectionInfo", "ImageCalibrator", "SpectrumCalibrator"]
 
-# Gain of the camera of the article, in electrons per ADU.
-_ARTICLE_GAIN_E_PER_ADU = 0.7
 _REFERENCE_NOT_USED = (
     "open-shutter reference spectra are not used any more: the noise of a "
     "spectrum is calculated from the closed-shutter spectra, the detector "
@@ -224,9 +223,13 @@ def _spectrum_measurement(
 class CorrectionInfo:
     """Small summary of one correction: what changed, and how certain it is.
 
-    ``corrected_mask`` marks the pixels or columns whose value changed.  In a
-    row-summed spectrum the article also reports columns that are likely part
-    of an event but are left as measured; these are in ``details["mask"]`` of
+    ``corrected_mask`` marks the pixels or columns whose value changed.  In an
+    image almost every lit pixel of a corrected column changes, most of them
+    by very little; ``details["detected_support"]`` of ``clean_image`` marks
+    the detected pixels alone, with one value for each lit pixel, in the order
+    of ``model.support_y`` and ``model.support_x``.  In a row-summed spectrum
+    the article also counts columns as detected that are likely part of an
+    event but are left as measured; these are in ``details["mask"]`` of
     ``clean_spectrum``, and the bright bands in ``details["band_mask"]``.
 
     ``variance_adu2`` has one value per detector column, in ADU squared.
@@ -235,7 +238,7 @@ class CorrectionInfo:
     corrected spectrum: the noise variance of the measurement plus the
     uncertainty of the particle charge in that column, never taken smaller
     than what remains of the excess once the estimated charge is removed.
-    It takes no credit for any averaging with neighbouring columns, and it is
+    It takes no credit for any averaging with neighboring columns, and it is
     not raised where the correction saw no event.  It is ``nan`` on bright
     bands, where the correction decides by a threshold and has no probability
     to build a variance from.
@@ -244,9 +247,11 @@ class CorrectionInfo:
     the profile-weighted estimate of the optical signal summed over the rows
     of each column, without the first and the last detector row: where the
     lit rows reach the edge of the image, the light of that row is missing.
-    The variance is conditional on the pixels the correction accepted as
-    particle charge: it grows as pixels are excluded, but it carries no term
-    for a wrong decision.  It is infinite where the correction abstained or
+    The estimate is not cut at zero, so noise makes some values negative
+    where there is little light.
+    The variance takes the weight of each pixel in the final fit as known: it
+    grows where pixels are left out or count less, but it carries no term for
+    a wrong decision.  It is infinite where the correction abstained or
     the column lies outside the calibrated profile, and the extracted spectrum
     beside an infinite variance is not corrected.
     """

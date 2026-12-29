@@ -300,6 +300,59 @@ def test_row_prior_is_gaussian_smoothed_and_bounded():
     assert capped.model.particle_prior.row_probability.max() <= cap
 
 
+def test_the_pixels_directly_beside_a_hit_pixel_are_counted():
+    """Stage 3: above, below, left and right, as far as the detector reaches."""
+
+    for pixels, places, hit in (
+        ([(2, 2)], 4, 0),
+        ([(5, 2), (5, 3), (6, 2), (6, 3)], 12, 4),
+        # the place inside the corner is beside two of the pixels, but one place
+        ([(5, 9), (5, 10), (5, 11), (6, 11)], 13, 4),
+        # joined at a corner only: one event, no pixel directly beside another
+        ([(9, 2), (10, 3)], 6, 0),
+        # at the edge of the detector, and in its corner
+        ([(0, 8), (0, 9)], 6, 2),
+        ([(13, 15)], 2, 0),
+    ):
+        frame = np.zeros((14, 16))
+        frame[tuple(np.transpose(pixels))] = 900.0
+        (event,) = cal._frame_events(
+            frame, frame, np.full(frame.shape, READ_SIGMA), _dark_settings())
+        events = cal._event_catalogue([(event, 7)])
+        assert events.size.tolist() == [len(pixels)], pixels
+        assert events.places.tolist() == [places], (pixels, events.places)
+        assert np.count_nonzero(events.beside) == hit, (pixels, events.beside)
+        assert events.frame.tolist() == [7] * len(pixels)
+
+
+def test_the_share_and_the_charge_beside_a_hit_pixel_are_measured():
+    """Stage 3: pi_N and mu_N, with one average event of the article added.
+
+    Each of the ten events covers 3 x 2 pixels: 16 places directly beside a
+    hit pixel, 6 of them hit.  A lone hit pixel has four places, none of them
+    hit.  The added event has 20 places and 1,662 ADU.
+    """
+
+    dark, sample = _detector()
+    dark[0, 40, 8] += 5000.0
+    charges = 900.0 + 80.0 * np.arange(10)
+    share = (0.39 * 20.0 + 60.0) / (20.0 + 160.0 + 4.0)
+    for options, article, usable in (
+        ({}, 1662.0, charges),
+        # the camera of the article has 0.7 electrons per ADU
+        ({"gain_e_per_adu": 1.4}, 831.0, charges),
+        # a charge at the end of the range is only a lower bound
+        ({"charge_ceiling_adu": PEDESTAL + 1500.0}, 1662.0, charges[:8]),
+    ):
+        prior = calibrate_image(
+            dark, sample, BACKGROUND, **options).model.particle_prior
+        assert abs(prior.neighbor_probability - share) < 1.0e-12, options
+        hit = 6.0 * usable.size
+        expected = (7.8 * article + hit * usable.mean()) / (7.8 + hit)
+        assert abs(prior.neighbor_mean_charge_adu - expected) < 3.0, (
+            options, prior.neighbor_mean_charge_adu, expected)
+
+
 def test_maximum_event_pixels_is_required():
     """Stage 8: A_max is calibrated, so there is no permissive sentinel."""
 
