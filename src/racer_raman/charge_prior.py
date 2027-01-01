@@ -1,10 +1,10 @@
 """Censored hyperexponential charge prior for detector-image events.
 
-The event-pixel catalogue is left truncated: a pixel only enters it when its
+The list of event pixels is left truncated: a pixel only enters it when its
 residual clears the growth threshold, so the smallest charges are missing in
 a pixel-dependent way.  Fitting the raw charges therefore biases every scale.
 These helpers fit the underlying positive charge distribution conditioned on
-that per-pixel threshold, as Stage 3 of Algorithm S1 of the article does.  The
+that per-pixel threshold, as Step 3 of Algorithm S1 of the article does.  The
 result stays a finite mixture of exponentials, so the Gaussian convolution in
 the inference step remains analytic.
 """

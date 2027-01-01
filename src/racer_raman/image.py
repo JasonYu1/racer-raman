@@ -11,6 +11,8 @@ import numpy as np
 from scipy import ndimage as ndi
 from scipy.special import gammaln, log_ndtr, logsumexp, xlogy
 
+from ._filters import marked_beside
+
 __all__ = [
     "ParticlePrior",
     "ImageModel",
@@ -22,14 +24,29 @@ __all__ = [
 _LOG_2PI = float(np.log(2.0 * np.pi))
 
 
+def _beside_one_or_more(name: str, values: object) -> tuple[float, float]:
+    """A value for pixels beside one hit pixel, and one for two or more."""
+
+    pair = np.asarray(values, dtype=np.float64)
+    if pair.shape not in ((), (2,)):
+        raise ValueError(
+            f"{name} must hold two values, for a pixel beside one hit pixel and "
+            "for a pixel beside two or more, or be a single number for both"
+        )
+    one, more = np.broadcast_to(pair, 2).tolist()
+    return one, more
+
+
 @dataclass(frozen=True)
 class ParticlePrior:
     """Particle incidence, charge mixture, and morphology from dark frames.
 
     ``neighbor_probability`` is the share of the pixels directly above, below,
     left or right of a hit pixel that are hit as well, and
-    ``neighbor_mean_charge_adu`` the mean charge of those that are.
-    ``calibrate_image`` measures both, and counts one average event of the
+    ``neighbor_mean_charge_adu`` the mean charge of those that are.  Each holds
+    two values, the first for pixels beside exactly one hit pixel and the
+    second for pixels beside two or more; a single number stands for both.
+    ``calibrate_image`` measures them, and counts one average event of the
     article along with those it finds, so that a few events still give usable
     values.  The defaults are the values of the article, whose camera has a
     gain of 0.7 electrons per ADU.
@@ -39,8 +56,8 @@ class ParticlePrior:
     amplitude_scales_adu: np.ndarray
     amplitude_weights: np.ndarray
     maximum_event_pixels: int
-    neighbor_probability: float = 0.39
-    neighbor_mean_charge_adu: float = 1662.0
+    neighbor_probability: tuple[float, float] = (0.12, 0.72)
+    neighbor_mean_charge_adu: tuple[float, float] = (964.0, 1799.0)
 
     def __post_init__(self) -> None:
         row_probability = np.array(self.row_probability, dtype=np.float64, copy=True)
@@ -85,11 +102,15 @@ class ParticlePrior:
                 raise ValueError(
                     "maximum_event_pixels must be a positive integer or None"
                 )
-        neighbor_probability = float(self.neighbor_probability)
-        if not 0.0 < neighbor_probability < 1.0:
+        neighbor_probability = _beside_one_or_more(
+            "neighbor_probability", self.neighbor_probability
+        )
+        if not all(0.0 < share < 1.0 for share in neighbor_probability):
             raise ValueError("neighbor_probability must lie in (0, 1)")
-        neighbor_charge = float(self.neighbor_mean_charge_adu)
-        if not np.isfinite(neighbor_charge) or neighbor_charge <= 0.0:
+        neighbor_charge = _beside_one_or_more(
+            "neighbor_mean_charge_adu", self.neighbor_mean_charge_adu
+        )
+        if not all(np.isfinite(mean) and mean > 0.0 for mean in neighbor_charge):
             raise ValueError("neighbor_mean_charge_adu must be finite and positive")
         row_probability.setflags(write=False)
         scales.setflags(write=False)
@@ -212,7 +233,7 @@ class ImageModel:
 
 @dataclass(frozen=True)
 class ImageConfig:
-    """Numerical settings for image inference and guarded correction."""
+    """Settings of RACER-2D.  The defaults are those of the article."""
 
     gain_e_per_adu: float = 0.7
     saturation_adu: float = 65535.0
@@ -231,7 +252,7 @@ class ImageConfig:
     poisson_chunk_pixels: int = 2048
     seed_residual_z: float = 1.0
     curvature_threshold: float = 8.0
-    growth_residual_z: float = 4.0
+    growth_residual_z: float = 5.0
     ring_radii: tuple[int, ...] = (1, 2)
     ring_minimum_counts: tuple[int, ...] = (3, 8)
     use_diagonal_connectivity: bool = True
@@ -825,7 +846,7 @@ def _base_inference(
         & np.isfinite(profile)
         & (profile > 0)
     )
-    # Stage 5 of Algorithm S1: the dark image and the instrumental background
+    # Step 5 of Algorithm S1: the dark image and the instrumental background
     # are subtracted, and nothing further.
     signal_support = raw_support - background[y, x]
     prior_mean, prior_precision, initial_variance = _reference_terms(
@@ -1113,13 +1134,14 @@ def _refit_with_neighbors(
     model: ImageModel,
     config: ImageConfig,
 ) -> Mapping[str, np.ndarray]:
-    """Stages 9 and 10 of Algorithm S1: the pixels beside an event, the refit.
+    """Steps 9 and 10 of Algorithm S1: the pixels beside an event, the refit.
 
     ``core`` marks the accepted event pixels.  The usable pixels directly
     above, below, left and right of them are judged again, with the share and
-    the mean charge that such pixels had in the closed-shutter frames.  In
-    each round the neighbors are judged against the current spectrum and every
-    column is then fitted again, without the core and without a cut at zero.
+    the mean charge that the closed-shutter frames gave for pixels beside one
+    hit pixel, or beside two or more.  In each round the neighbors are judged
+    against the current spectrum and every column is then fitted again, without
+    the core and without a cut at zero.
     ``excluded_columns`` receive no correction, so no neighbor is judged there.
     """
 
@@ -1131,15 +1153,15 @@ def _refit_with_neighbors(
     detector_variance = np.asarray(
         model.support_detector_variance_adu2, dtype=np.float64
     )
-    share = float(model.particle_prior.neighbor_probability)
-    mean_charge = float(model.particle_prior.neighbor_mean_charge_adu)
-
     core_image = np.zeros(model.profile.shape, dtype=bool)
     core_image[y, x] = core
-    beside = ndi.binary_dilation(
-        core_image, structure=ndi.generate_binary_structure(2, 1)
-    )
-    neighbors = beside[y, x] & ~core & available & ~excluded_columns[x]
+    beside = marked_beside(core_image)[y, x]
+    neighbors = (beside > 0) & ~core & available & ~excluded_columns[x]
+    # An event pixel with no other one beside it takes the values for one.
+    prior = model.particle_prior
+    share = np.broadcast_to(prior.neighbor_probability, 2)
+    mean_charge = np.broadcast_to(prior.neighbor_mean_charge_adu, 2)
+    cases = tuple(zip((beside < 2, beside > 1), share, mean_charge, strict=True))
 
     probability = np.array(base["event_probability"], dtype=np.float64)
     expected_charge = np.array(base["expected_charge"], dtype=np.float64)
@@ -1147,19 +1169,20 @@ def _refit_with_neighbors(
     expected_charge[core] = 0.0
 
     def judge(pixels: np.ndarray, spectrum: np.ndarray) -> None:
-        index = np.flatnonzero(pixels)
-        evidence = _event_evidence(
-            signal_support=signal[index],
-            optical_mean=profile[index] * spectrum[x[index]],
-            detector_variance=detector_variance[index],
-            event_probability_prior=np.full(index.size, share),
-            scales=np.array([mean_charge]),
-            weights=np.ones(1),
-            config=config,
-        )
-        finite = np.asarray(evidence["finite"], dtype=bool)
-        probability[index[finite]] = evidence["event_probability"][finite]
-        expected_charge[index[finite]] = evidence["expected_charge"][finite]
+        for of_case, case_share, case_charge in cases:
+            index = np.flatnonzero(pixels & of_case)
+            evidence = _event_evidence(
+                signal_support=signal[index],
+                optical_mean=profile[index] * spectrum[x[index]],
+                detector_variance=detector_variance[index],
+                event_probability_prior=np.full(index.size, case_share),
+                scales=np.array([case_charge]),
+                weights=np.ones(1),
+                config=config,
+            )
+            finite = np.asarray(evidence["finite"], dtype=bool)
+            probability[index[finite]] = evidence["event_probability"][finite]
+            expected_charge[index[finite]] = evidence["expected_charge"][finite]
 
     def fitted(spectrum: np.ndarray) -> Mapping[str, np.ndarray]:
         noise = np.clip(profile * spectrum[x], 0.0, None) / float(
@@ -1261,7 +1284,7 @@ def _profile_extract(
     accepted_image = np.zeros_like(grown)
     out_of_model_image = np.zeros_like(grown)
     raw = np.asarray(frame, dtype=float)
-    # Stage 8 of Algorithm S1 accepts a component only up to the area of the
+    # Step 8 of Algorithm S1 accepts a component only up to the area of the
     # largest calibrated event. That is a calibrated quantity, so there is no
     # sentinel that would let the area clause pass for every component.
     maximum_pixels = int(model.particle_prior.maximum_event_pixels)
@@ -1367,10 +1390,10 @@ def clean_image(
     repair: str = "model",
     return_details: bool = False,
 ) -> np.ndarray | tuple[np.ndarray, Mapping[str, object]]:
-    """Remove detected cosmic-ray charge from one calibrated detector image.
+    """Remove detected cosmic-ray charge from one raw detector image.
 
     ``background`` is the per-pixel dark plus instrumental background map.
-    With ``repair='model'`` the detected pixels take the clean profile refit,
+    With ``repair='model'`` the detected pixels take the light of the last fit,
     and every other lit pixel of a corrected column loses the small charge
     expected in it. ``repair='subtract'`` subtracts the expected charge from
     all of them.
@@ -1379,7 +1402,8 @@ def clean_image(
 
     In the details, ``detected_support`` marks the detected pixels, and
     ``accepted_support`` these without the likely ones beside an event, in the
-    order of ``model.support_y`` and ``model.support_x``.
+    order of ``model.support_y`` and ``model.support_x``.  Both mark pixels of
+    corrected columns only.
     """
 
     if repair not in {"model", "subtract"}:

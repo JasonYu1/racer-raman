@@ -1,6 +1,7 @@
 """Where the light falls on the detector, and how it is spread over the rows.
 
-Array functions behind Stage 4 of Algorithm S1 of the article.  "Light" is an
+Array functions behind Step 4 of Algorithm S1 of the article and two of its
+inputs, the optical trace and the instrumental background.  "Light" is an
 average open-shutter image with the dark image subtracted, of shape
 ``(detector rows, detector columns)``, in ADU.
 """
@@ -256,8 +257,8 @@ def _light_outside(signal: np.ndarray, half_width: int) -> float:
 def estimate_readout_light(light: np.ndarray, half_width: int) -> np.ndarray:
     """Light that falls on the detector while it is read out, from one exposure.
 
-    Without a shutter that closes before the readout, each row passes the lit
-    rows on its way to the readout register and collects light there.  That
+    Without a shutter that closes before the readout, each row read after the
+    lit ones passes them on its way out and collects light there.  That
     light does not depend on the exposure time and can exceed the signal at
     short exposures.  It is proportional to the light of the rows passed, with
     one factor for the whole detector.  The factor, and the end of the

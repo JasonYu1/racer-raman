@@ -193,6 +193,24 @@ def test_one_exposure_finds_the_lit_rows_behind_the_readout_light() -> None:
     assert rms < 0.1 * np.sqrt(np.mean(truth**2)), rms
 
 
+def test_light_outside_the_spectrum_adds_its_shot_noise() -> None:
+    """The background that a series measures, or with one exposure all of it."""
+
+    for with_series in (True, False):
+        fitted = _calibration(100, with_series)
+        light = fitted.background_adu - fitted.dark_master_adu
+        assert np.any(light) and np.any(fitted.diffuse_photo_adu)
+        if not with_series:
+            light = light + fitted.diffuse_photo_adu
+        expected = fitted.dark_variance_adu2 + np.maximum(light, 0.0) / 0.7
+        pixels = fitted.model.support_y, fitted.model.support_x
+        noise = fitted.model.support_detector_variance_adu2
+        assert np.allclose(noise, expected[pixels], rtol=1.0e-12), with_series
+        # and the light is that which the frames were made with
+        truth = fitted.dark_variance_adu2 + _readout_light() / 0.7
+        assert abs(np.median(noise / truth[pixels]) - 1.0) < 0.05, with_series
+
+
 def test_an_exposure_shorter_than_the_time_of_one_row() -> None:
     """Each row then collects more light from a lit row it passes than the
     lit row did during the exposure."""
@@ -391,7 +409,7 @@ def test_a_drifting_offset_of_the_frames_changes_nothing() -> None:
 
 
 def test_the_profile_is_corrected_where_a_column_holds_enough_light() -> None:
-    """Stage 4: by what the model leaves unexplained in the sample frames."""
+    """Step 4: by what the model leaves unexplained in the sample frames."""
 
     rows = np.arange(ROWS, dtype=float)[:, None]
     original = cal._profile_residual
@@ -476,20 +494,28 @@ def test_events_of_all_exposures_are_pooled_but_not_their_rate() -> None:
     assert not np.array_equal(
         pooled.amplitude_scales_adu, alone.amplitude_scales_adu
     )
-    # the pixels directly beside a hit one are pooled too, and one average event
+    # the pixels directly beside hit ones are pooled too, and one average event
     # of the article is added
     events = [
         cal._measure_dark_stack("dark", closed, settings).events
         for closed, _ in series.values()
     ]
-    charges = np.concatenate([each.charge_adu[each.beside] for each in events])
-    places = 20.0 + sum(int(each.places.sum()) for each in events)
-    assert len(charges) > 100
-    assert np.isclose(pooled.neighbor_probability, (7.8 + len(charges)) / places)
-    assert np.isclose(
-        pooled.neighbor_mean_charge_adu,
-        (7.8 * 1662.0 + charges.sum()) / (7.8 + len(charges)),
-    )
+    places = sum(each.places.sum(axis=0) for each in events)
+    beside = np.concatenate([each.beside for each in events])
+    charge = np.concatenate([each.charge_adu for each in events])
+    assert np.count_nonzero(beside > 1) > 100
+    for case, charges, own_places, share, mean in (
+        (0, charge[beside == 1], 11.0, 0.12, 964.0),
+        (1, charge[beside > 1], 9.0, 0.72, 1799.0),
+    ):
+        hits = own_places * share + len(charges)
+        assert np.isclose(
+            pooled.neighbor_probability[case], hits / (own_places + places[case])
+        )
+        assert np.isclose(
+            pooled.neighbor_mean_charge_adu[case],
+            (own_places * share * mean + charges.sum()) / hits,
+        )
 
 
 def _warnings_from(function, *arguments, **options) -> str:
@@ -534,6 +560,43 @@ def test_images_without_clearly_lit_rows_give_a_warning() -> None:
                 ImageCalibrator.fit, closed, opened, exposure_series=series,
                 trace_center_rows=rows)
             assert ("order (closed_shutter" in said) == (step < 0), said
+
+
+def test_light_that_grows_with_the_exposure_gives_a_warning() -> None:
+    """Where it lies on all rows, and some columns hold little other light."""
+
+    rng = np.random.default_rng(4)
+    shape = (FRAMES, ROWS, COLUMNS)
+    dim_columns = DIM.stop - DIM.start
+    brightness = np.full(COLUMNS, 0.8)
+    brightness[DIM] = 1.0
+    for per_second, frames, least, most, adu in (
+        (0.0, FRAMES, 0, 0, None),
+        (20.0, FRAMES, 0, 0, None),
+        # those at the edges of the dim stretch share the light of the others
+        (60.0, FRAMES, 30, dim_columns, 30.0),
+        # beside so much light, all but the brightest columns hold little
+        (2000.0, 5, dim_columns, COLUMNS - 20, 800.0),
+    ):
+        series = {}
+        for ms, (closed, opened) in _series().items():
+            light = per_second * ms / 1000.0 * brightness
+            shot = rng.normal(0.0, 1.0, shape) * np.sqrt(light / 0.7)
+            series[ms] = closed, (opened + light + shot)[:frames]
+        closed, opened = series[500]
+        said = _warnings_from(
+            ImageCalibrator.fit, closed, opened, exposure_series=series)
+        assert ("room light" in said) == (adu is not None), (per_second, said)
+        if adu is not None:
+            named, level = (
+                int(said.split(after)[0].split()[-1])
+                for after in (" weakly lit columns", " ADU per pixel of light"))
+            assert least <= named <= most, said
+            assert abs(level / adu - 1.0) < 0.1, said
+        # with one exposure it counts in the noise, and there is no warning
+        said = _warnings_from(
+            ImageCalibrator.fit, closed, opened - _readout_light())
+        assert "room light" not in said, (per_second, said)
 
 
 def test_an_offset_between_stacks_is_not_taken_for_light() -> None:
@@ -757,28 +820,45 @@ def test_an_event_on_the_lit_rows_is_removed() -> None:
 
 
 def test_a_calibrator_saved_by_an_earlier_version_still_works() -> None:
-    """It lacks the names that came later and gets the values of the article."""
+    """Without the names that came later, it gets the values of the article.
+
+    Or it holds one share and one mean charge, for all pixels beside an event.
+    """
 
     closed, opened, _ = _stacks(500)
+    row = int(round(CENTER[60]))
     frame = np.array(opened[7], dtype=float)
-    frame[int(round(CENTER[60])), 59:62] += (30.0, 3000.0, 30.0)
+    frame[row, 59:62] += (30.0, 3000.0, 30.0)
     fitted = ImageCalibrator.fit(closed, opened)
     model = fitted._calibration.model
-    article = dataclasses.replace(
-        model.particle_prior,
-        neighbor_probability=0.39, neighbor_mean_charge_adu=1662.0)
-    expected = clean_image(
-        frame, fitted._calibration.background_adu,
-        dataclasses.replace(model, particle_prior=article))
-    assert not np.array_equal(fitted.correct(frame), expected)
-    for saved in (model.particle_prior, fitted._config):
-        for name in list(vars(saved)):
-            if name.startswith("neighbor_"):
-                del vars(saved)[name]
-    loaded = pickle.loads(pickle.dumps(fitted))
-    corrected, info = loaded.correct(frame, return_info=True)
-    assert info.corrected_mask[:, 60].any()
-    assert np.array_equal(corrected, expected)
+    results = [fitted.correct(frame)]
+    for saved, meaning in (
+        ({}, ((0.12, 0.72), (964.0, 1799.0))),
+        (
+            dict(neighbor_probability=0.39, neighbor_mean_charge_adu=1662.0),
+            ((0.39, 0.39), (1662.0, 1662.0)),
+        ),
+    ):
+        prior = dataclasses.replace(
+            model.particle_prior,
+            neighbor_probability=meaning[0], neighbor_mean_charge_adu=meaning[1])
+        expected = clean_image(
+            frame, fitted._calibration.background_adu,
+            dataclasses.replace(model, particle_prior=prior))
+        earlier = pickle.loads(pickle.dumps(fitted))
+        for part in (earlier._calibration.model.particle_prior, earlier._config):
+            for name in list(vars(part)):
+                if name.startswith("neighbor_"):
+                    del vars(part)[name]
+        vars(earlier._calibration.model.particle_prior).update(saved)
+        loaded = pickle.loads(pickle.dumps(earlier))
+        corrected, info = loaded.correct(frame, return_info=True)
+        assert info.corrected_mask[:, 60].any()
+        assert np.array_equal(corrected, expected), saved
+        results.append(corrected)
+    # the three sets of values do not give the same result
+    for index, one in enumerate(results):
+        assert not any(np.array_equal(one, other) for other in results[:index])
 
 
 def main() -> int:

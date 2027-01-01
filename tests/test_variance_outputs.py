@@ -230,7 +230,7 @@ def test_a_sparse_library_does_not_collapse_the_charge_uncertainty() -> None:
 
 
 def test_blending_with_the_local_estimate_earns_no_smaller_variance() -> None:
-    """A corrected column is averaged with its neighbours, but the reported
+    """A corrected column is averaged with its neighbors, but the returned
     variance stays that of the column's own measurement, never below it."""
 
     values, variance = _flat_spectrum()

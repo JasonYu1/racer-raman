@@ -64,7 +64,7 @@ def test_image_correction_settings_are_those_of_table_s1() -> None:
             ring_minimum_counts=(3, 8),
             seed_residual_z=1.0,
             curvature_threshold=8.0,
-            growth_residual_z=4.0,
+            growth_residual_z=5.0,
             use_diagonal_connectivity=True,
             maximum_component_width_columns=40,
             maximum_peak_raw_adu=60000.0,
@@ -78,7 +78,10 @@ def test_image_correction_settings_are_those_of_table_s1() -> None:
     # measured by the calibration, and used as they are only without one
     _check(
         image_module.ParticlePrior,
-        dict(neighbor_probability=0.39, neighbor_mean_charge_adu=1662.0),
+        dict(
+            neighbor_probability=(0.12, 0.72),
+            neighbor_mean_charge_adu=(964.0, 1799.0),
+        ),
     )
 
 
@@ -179,10 +182,22 @@ def test_a_column_beside_an_event_needs_less_to_count_as_event() -> None:
 
 
 LIT_ROWS = slice(6, 18)
+# The pixels of an event that hold 2,500 ADU each, and its faint last pixel.
+EVENTS = {
+    # directly beside one of them
+    "row": (((11, 20), (11, 21)), (11, 22)),
+    # beside two
+    "corner": (((11, 20), (11, 21), (12, 20)), (12, 21)),
+    # beside all four, none of which lies directly beside another
+    "ring": (((10, 21), (11, 20), (11, 22), (12, 21)), (11, 21)),
+}
 
 
 def _frame_with_an_event(
-    edge_adu: float, light_adu: float = 40.0, width_rows: float = np.inf
+    edge_adu: float,
+    light_adu: float = 40.0,
+    width_rows: float = np.inf,
+    event: str = "row",
 ) -> tuple:
     """A frame with light and one event whose last pixel holds ``edge_adu``.
 
@@ -215,8 +230,10 @@ def _frame_with_an_event(
     noise[:, 19:24] = 0.0
     light = light_adu * shape
     frame = light + noise * np.sqrt(16.0 + np.maximum(light, 0.0) / GAIN)
-    frame[11, 20:22] = light[11, 20:22] + 2500.0
-    frame[11, 22] = light[11, 22] + edge_adu
+    bright, faint = EVENTS[event]
+    for pixel in bright:
+        frame[pixel] += 2500.0
+    frame[faint] += edge_adu
     return frame, model
 
 
@@ -248,12 +265,38 @@ def test_a_likely_event_pixel_beside_an_event_is_detected() -> None:
         assert not detected[:, :19].any() and not detected[:, 24:].any()
 
 
-def _directly_beside(pixels: np.ndarray) -> np.ndarray:
-    beside = np.zeros_like(pixels)
+def test_an_event_grows_through_pixels_five_noise_units_bright() -> None:
+    """The last pixel stands 4.9 of them above the spectrum, or 5.1."""
+
+    for edge_adu, joins in ((44.0, False), (46.0, True)):
+        _, accepted, _, _ = _cleaned(*_frame_with_an_event(edge_adu))
+        assert accepted[11, 20] and accepted[11, 21], edge_adu
+        assert accepted[11, 22] == joins, edge_adu
+
+
+def _number_beside(pixels: np.ndarray) -> np.ndarray:
+    """How many of the marked pixels lie directly beside each pixel."""
+
+    number = np.zeros(pixels.shape, dtype=int)
     for row, column in np.argwhere(pixels):
         for down, right in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-            beside[row + down, column + right] = True
-    return beside & ~pixels
+            number[row + down, column + right] += 1
+    return number
+
+
+def _directly_beside(pixels: np.ndarray) -> np.ndarray:
+    return (_number_beside(pixels) > 0) & ~pixels
+
+
+def test_a_pixel_beside_two_event_pixels_needs_less_charge() -> None:
+    """28 ADU count beside two or four event pixels, but not beside one."""
+
+    for event, found in (("row", False), ("corner", True), ("ring", True)):
+        frame, model = _frame_with_an_event(28.0, event=event)
+        _, accepted, judged, detected = _cleaned(frame, model)
+        bright, faint = EVENTS[event]
+        assert sorted(map(tuple, np.argwhere(accepted))) == sorted(bright), event
+        assert judged[faint] and detected[faint] == found, event
 
 
 def test_a_pixel_at_the_corner_of_an_event_is_not_judged_again() -> None:
@@ -267,13 +310,15 @@ def test_a_pixel_at_the_corner_of_an_event_is_not_judged_again() -> None:
     assert not detected[12, 22]
 
 
-def _judged(excess: float, variance: float, prior) -> tuple[float, float]:
+def _judged(
+    excess: float, variance: float, share: float, mean: float
+) -> tuple[float, float]:
     """Whether a pixel holds charge, and how much of it to remove.
 
-    By numerical integration over the charge.
+    By numerical integration over the charge.  A ``share`` of such pixels hold
+    charge, with the given ``mean``.
     """
 
-    share, mean = prior.neighbor_probability, prior.neighbor_mean_charge_adu
     sigma = variance**0.5
     charge = np.linspace(
         max(0.0, excess - 12.0 * sigma), max(0.0, excess) + 12.0 * sigma, 20001
@@ -285,10 +330,10 @@ def _judged(excess: float, variance: float, prior) -> tuple[float, float]:
     return present / (present + absent), removed / (present + absent)
 
 
-def _last_stage(
+def _last_step(
     frame: np.ndarray, model, accepted: np.ndarray, config: ImageConfig
 ) -> tuple:
-    """Stage 10 of Algorithm S1, written out pixel by pixel."""
+    """Step 10 of Algorithm S1, written out pixel by pixel."""
 
     base = image_module._base_inference(frame, np.zeros_like(frame), model, config)
     pixel = model.support_y, model.support_x
@@ -299,6 +344,8 @@ def _last_stage(
     dark[pixel] = model.support_detector_variance_adu2
     spectrum = np.array(base["solve"]["spectrum"])
     beside = _directly_beside(accepted) & (profile > 0.0)
+    number = _number_beside(accepted)
+    prior = model.particle_prior
     probability[accepted], charge[accepted] = 1.0, 0.0
 
     def noise(row: int, column: int) -> float:
@@ -308,10 +355,12 @@ def _last_stage(
     def judge(pixels: np.ndarray) -> None:
         for row, column in np.argwhere(pixels):
             light = profile[row, column] * spectrum[column]
+            case = 1 if number[row, column] >= 2 else 0
             probability[row, column], charge[row, column] = _judged(
                 frame[row, column] - light,
                 noise(row, column),
-                model.particle_prior,
+                prior.neighbor_probability[case],
+                prior.neighbor_mean_charge_adu[case],
             )
 
     def fit() -> tuple[np.ndarray, np.ndarray]:
@@ -336,34 +385,47 @@ def test_a_column_with_an_event_is_fitted_as_in_algorithm_s1() -> None:
     """With light and without, where the fitted value is negative.
 
     The last pixel of the event is just bright enough to be judged part of
-    it, or, where the light is 40 ADU, bright enough to belong to it by itself.
-    In the last three cases the camera and the particles are others.
+    it, or bright enough to belong to it by itself.  It lies beside one, two
+    or four other pixels of the event.  In the last five cases the camera and
+    the particles are others.
     """
 
     article = (ImageConfig(), {})
     other = (
         ImageConfig(gain_e_per_adu=1.3, neighbor_rounds=2),
-        dict(neighbor_probability=0.25, neighbor_mean_charge_adu=900.0),
+        dict(
+            neighbor_probability=(0.25, 0.6),
+            neighbor_mean_charge_adu=(900.0, 1400.0),
+        ),
     )
-    for (config, particles), light_adu, edge_adu, by_itself in (
-        (article, 40.0, 32.0, False),
-        (article, -3.0, 15.0, False),
-        (article, 40.0, 45.0, True),
-        (other, 40.0, 25.0, False),
-        (other, -3.0, 18.0, False),
-        (other, 40.0, 45.0, True),
+    for (config, particles), event, light_adu, edge_adu, by_itself in (
+        (article, "row", 40.0, 36.0, False),
+        (article, "row", -3.0, 18.0, False),
+        (article, "row", 40.0, 70.0, True),
+        (article, "corner", 40.0, 30.0, False),
+        (article, "corner", -3.0, 16.0, False),
+        (article, "corner", 40.0, 70.0, True),
+        (article, "ring", 40.0, 30.0, False),
+        (other, "row", 40.0, 28.0, False),
+        (other, "row", -3.0, 18.0, False),
+        (other, "row", 40.0, 60.0, True),
+        (other, "corner", 40.0, 26.0, False),
+        (other, "ring", -3.0, 16.0, False),
     ):
-        frame, model = _frame_with_an_event(edge_adu, light_adu, width_rows=3.0)
+        frame, model = _frame_with_an_event(
+            edge_adu, light_adu, width_rows=3.0, event=event
+        )
         model = dataclasses.replace(
             model,
             particle_prior=dataclasses.replace(model.particle_prior, **particles),
         )
         details, accepted, _, detected = _cleaned(frame, model, config)
-        spectrum, variance, probability, charge, expected = _last_stage(
+        spectrum, variance, probability, charge, expected = _last_step(
             frame, model, accepted, config
         )
         assert np.array_equal(detected, expected)
-        assert expected[11, 22] and accepted[11, 22] == by_itself, edge_adu
+        last = EVENTS[event][1]
+        assert expected[last] and accepted[last] == by_itself, (event, edge_adu)
         fitted = expected.any(axis=0)
         assert np.array_equal(details["corrected"], fitted)
         assert (spectrum[fitted] < 0.0).any() == (light_adu < 0.0)
@@ -374,7 +436,8 @@ def test_a_column_with_an_event_is_fitted_as_in_algorithm_s1() -> None:
             (details["event_probability"], probability[pixel]),
             (details["expected_charge"], charge[pixel]),
         ):
-            assert np.allclose(found, wanted, rtol=1.0e-9, atol=1.0e-9), light_adu
+            assert np.allclose(found, wanted, rtol=1.0e-9, atol=1.0e-9), (
+                event, light_adu)
         # detected pixels take the fitted light, others lose their charge
         cleaned = frame - np.where(fitted, charge, 0.0)
         cleaned[expected] = (model.profile * spectrum)[expected]
@@ -416,7 +479,7 @@ def test_a_column_without_a_correction_keeps_its_plain_fit() -> None:
 def test_a_column_with_too_little_left_is_given_up_after_the_fit() -> None:
     """The event covers the rows that hold nearly all the light of column 21."""
 
-    frame, model = _frame_with_an_event(42.0, width_rows=1.0)
+    frame, model = _frame_with_an_event(50.0, width_rows=1.0)
     frame[10:14, 21] += 2500.0
     details, _, judged, detected = _cleaned(frame, model)
     assert not details["abstain_columns"].any()
@@ -433,9 +496,9 @@ def test_an_event_that_reaches_into_a_given_up_column_keeps_its_neighbors() -> N
     """Column 20 is given up for the first event, not for the second."""
 
     frame, model = _frame_with_an_event(0.0)
-    frame[11, 20:22] = 62000.0, 40.0 + 30.0
+    frame[11, 20:22] = 62000.0, 40.0 + 38.0
     frame[8, 20:22] = 2500.0
-    frame[8, 19] = 40.0 + 30.0
+    frame[8, 19] = 40.0 + 38.0
     details, accepted, judged, detected = _cleaned(frame, model)
     assert np.flatnonzero(details["abstain"]).tolist() == [20]
     assert not accepted[8, 19] and judged[8, 19] and detected[8, 19]
@@ -461,11 +524,20 @@ def test_a_saturated_pixel_does_not_count_in_the_fit() -> None:
 
 def test_impossible_settings_for_the_neighbors_are_refused() -> None:
     prior = _frame_with_an_event(0.0)[1].particle_prior
+    # one number stands for both cases
+    both = dataclasses.replace(
+        prior, neighbor_probability=0.4, neighbor_mean_charge_adu=1700
+    )
+    assert both.neighbor_probability == (0.4, 0.4)
+    assert both.neighbor_mean_charge_adu == (1700.0, 1700.0)
     for change in (
         lambda: dataclasses.replace(prior, neighbor_probability=0.0),
-        lambda: dataclasses.replace(prior, neighbor_probability=1.0),
-        lambda: dataclasses.replace(prior, neighbor_mean_charge_adu=0.0),
-        lambda: dataclasses.replace(prior, neighbor_mean_charge_adu=np.nan),
+        lambda: dataclasses.replace(prior, neighbor_probability=(0.0, 0.7)),
+        lambda: dataclasses.replace(prior, neighbor_probability=(0.1, 1.0)),
+        lambda: dataclasses.replace(prior, neighbor_probability=(0.1, 0.5, 0.7)),
+        lambda: dataclasses.replace(prior, neighbor_mean_charge_adu=(900.0, 0.0)),
+        lambda: dataclasses.replace(prior, neighbor_mean_charge_adu=(np.nan, 900.0)),
+        lambda: dataclasses.replace(prior, neighbor_mean_charge_adu=[900.0]),
         ImageConfig(neighbor_rounds=0).validate,
         ImageConfig(neighbor_detection_probability=0.0).validate,
         ImageConfig(neighbor_detection_probability=1.5).validate,

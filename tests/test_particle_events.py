@@ -260,7 +260,7 @@ def test_a_short_stack_warns_that_noise_passes_as_events() -> None:
     message = said(short)
     assert message == (
         SHORT_STACK + " rests on 40 frames; below 300, read noise can be "
-        "reported as small particle events. Use at least 300 dark frames "
+        "taken for small particle events. Use at least 300 dark frames "
         "per stack")
     message = said(full, pilot_frames=299)
     assert more_pilot in message and more_frames not in message

@@ -1,4 +1,4 @@
-"""A running median that does not depend on the SciPy version."""
+"""Small filters: a running median, and a count of the marked pixels beside each."""
 
 from __future__ import annotations
 
@@ -19,3 +19,15 @@ def running_median(values: np.ndarray, width: int) -> np.ndarray:
     extended = np.pad(values, beyond, mode="edge")
     filtered = ndi.median_filter(extended, size=width, mode="nearest")
     return filtered[beyond : beyond + values.size]
+
+
+def marked_beside(marked: np.ndarray) -> np.ndarray:
+    """How many of the pixels directly above, below, left and right are marked."""
+
+    marked = marked.astype(np.int8)
+    count = np.zeros_like(marked)
+    count[1:] += marked[:-1]
+    count[:-1] += marked[1:]
+    count[:, 1:] += marked[:, :-1]
+    count[:, :-1] += marked[:, 1:]
+    return count

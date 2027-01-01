@@ -39,11 +39,10 @@ constructs a DataFrame indexed by experiment, exposure time, and frame.
 `event_widths` the number of detector columns each event crossed.
 `ProjectedEvents(column_charges_adu, event_widths)` rebuilds the measurement.
 
-`library_event` marks the 1,251 events (4,276 charges) from which the results
-reported in the paper built the particle charges. The other 1,214 were held
-out, and the test events were drawn from them. A benchmark that takes its
-test events from this file must therefore build its charges from the marked
-events alone:
+`library_event` marks the 1,251 events (4,276 charges) that gave the particle
+charges in the paper. The other 1,214 were held out, and the test events were
+drawn from them. A benchmark that takes its test events from this file must
+therefore build its charges from the marked events alone:
 
 ```python
 keep = saved["library_event"]
@@ -53,8 +52,8 @@ library = ProjectedEvents(
 )
 ```
 
-Those results took the event rate from a line fitted to row-summed dark stacks
-at six exposures, 100 ms to 5 s:
+The paper took the event rate from a line fitted to row-summed dark stacks at
+six exposures, 100 ms to 5 s:
 `EventRate(0.0, 0.02680696758692799, 0.00010473397570171764, detector_columns=2000)`.
 The line was fitted on the 4,773 calibration frames of those stacks, the rest
 being held out for testing; `fit_event_rate` on all 6,000 frames gives a slope

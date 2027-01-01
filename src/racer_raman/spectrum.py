@@ -705,11 +705,11 @@ def _bayesian_despike(
             corrected,
         )
         corrected = np.where(estimate > 0.0, blended, values)
-        # The reported variance takes no credit for this blend.  Adding the
+        # The returned variance takes no credit for this blend.  Adding the
         # two precisions would put a corrected column well below its
         # measurement variance, but the local estimate is an average of the
-        # neighbouring columns: it is biased wherever the spectrum has
-        # structure, and its error is shared with those neighbours.  Against
+        # neighboring columns: it is biased wherever the spectrum has
+        # structure, and its error is shared with those neighbors.  Against
         # measured events that smaller variance covered too few true values,
         # so the variance stays that of the column's own measurement.
 
@@ -899,7 +899,7 @@ def clean_spectrum(
     column, whether that charge was subtracted or left in.  The charge
     uncertainty is never taken smaller than what remains of the excess once
     the estimated charge is removed, so a sparse charge library cannot make it
-    vanish.  The variance takes no credit for any averaging with neighbouring
+    vanish.  The variance takes no credit for any averaging with neighboring
     columns, and it is not raised where the model sees no event.  It is
     ``nan`` on bright-band columns, where the masked-baseline branch decides
     by a threshold and has no probability to build a variance from.

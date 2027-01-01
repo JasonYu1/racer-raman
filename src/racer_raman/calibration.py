@@ -13,6 +13,7 @@ import numpy as np
 from scipy import ndimage as ndi
 from scipy.optimize import nnls
 
+from ._filters import marked_beside
 from .charge_prior import select_charge_prior
 from .image import ImageModel, ParticlePrior, build_image_model
 from .optical_profile import (
@@ -56,9 +57,13 @@ _RELIABLE_DARK_EVENTS = 100
 # covers about 260.
 _LARGER_THAN_A_PARTICLE = 1000
 
-# An average event of the article has this many pixels directly beside one of
-# its pixels, its own among them.
-_ARTICLE_NEIGHBORS_PER_EVENT = 20.0
+# An average event of the article has this many pixels directly beside exactly
+# one of its pixels, and beside two or more, its own among them.
+_ARTICLE_NEIGHBORS_PER_EVENT = (11.0, 9.0)
+
+# In a column with little light from the sample, other light passes for particle
+# charge from about five noise units on.  The warning comes before that.
+_MUCH_OTHER_LIGHT = 3.0
 
 # Gain of the camera of the article, in electrons per ADU.
 _ARTICLE_GAIN_E_PER_ADU = 0.7
@@ -73,8 +78,9 @@ class ImageCalibration:
     dark_master_adu: np.ndarray
     dark_variance_adu2: np.ndarray
     dark_frame_offsets_adu: np.ndarray
-    # The light outside the trace, one value per column. Distinct from
-    # background_adu, which is the dark image plus the instrumental background.
+    # The light that is left outside the trace once background_adu, the dark
+    # image plus the instrumental background, is subtracted; one value per
+    # column.
     diffuse_photo_adu: np.ndarray
     # Events found in all closed-shutter frames given.
     n_dark_events: int
@@ -431,12 +437,13 @@ def _grid_offsets(
 
 @dataclass(frozen=True)
 class _DarkEvents:
-    """Per-pixel event catalogue from one closed-shutter stack.
+    """The pixels of all events in one closed-shutter stack.
 
     Every field is one entry per event pixel, except ``size`` and ``places``,
-    which are one entry per connected component.  ``beside`` marks the event
-    pixels that lie directly above, below, left or right of another one, and
-    ``places`` counts all detector pixels that do, hit or not.
+    which are one entry per connected component.  ``beside`` says how many of
+    the pixels directly above, below, left and right of an event pixel belong
+    to the event as well.  ``places`` counts the detector pixels, hit or not,
+    directly beside exactly one pixel of the event, and beside two or more.
     """
 
     charge_adu: np.ndarray
@@ -499,7 +506,7 @@ def _measure_dark_stack(
 ) -> _DarkStack:
     """Dark image, detector noise and particle events of one stack, in ADU.
 
-    Stage 2 of Algorithm S1 and the events of Stage 3.  Evenly spaced pilot
+    Step 2 of Algorithm S1 and the events of Step 3.  Evenly spaced pilot
     frames give the dark image and a robust noise scale per pixel.  Every
     frame then contributes to the variance and is searched for events.  The
     frames are read a few at a time.
@@ -571,23 +578,14 @@ def _measure_dark_stack(
     )
 
 
-def _directly_beside(hit: np.ndarray) -> np.ndarray:
-    """Pixels directly above, below, left or right of a hit pixel."""
-
-    beside = np.zeros_like(hit)
-    beside[1:] |= hit[:-1]
-    beside[:-1] |= hit[1:]
-    beside[:, 1:] |= hit[:, :-1]
-    beside[:, :-1] |= hit[:, 1:]
-    return beside
-
-
 def _frame_events(
     frame_adu: np.ndarray,
     residual_adu: np.ndarray,
     scale_adu: np.ndarray,
     settings: _DarkSettings,
-) -> list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, int]]:
+) -> list[
+    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, tuple[int, int]]
+]:
     """Each event in one dark frame, as ``_DarkEvents`` lists them.
 
     An event is a connected group of pixels above the growth threshold that
@@ -595,6 +593,7 @@ def _frame_events(
     """
 
     zscore = residual_adu / scale_adu
+    # a saturated pixel has no measured charge and is not counted as hit
     zscore[frame_adu >= settings.saturation_adu] = -np.inf
     seed = zscore >= settings.seed_sigma
     if not np.any(seed):
@@ -611,7 +610,7 @@ def _frame_events(
             for part, size in zip(boxes[int(label) - 1], labels.shape, strict=True)
         )
         hit = labels[box] == label
-        beside = _directly_beside(hit)
+        beside = marked_beside(hit)
         rows, columns = np.nonzero(hit)
         rows = rows + box[0].start
         columns = columns + box[1].start
@@ -625,7 +624,7 @@ def _frame_events(
                 rows,
                 beside[hit],
                 at_ceiling,
-                int(np.count_nonzero(beside)),
+                (int(np.count_nonzero(beside == 1)), int(np.count_nonzero(beside > 1))),
             )
         )
     return events
@@ -646,7 +645,7 @@ def _event_catalogue(found: list[tuple[tuple[Any, ...], int]]) -> _DarkEvents:
         charge_adu=joined(0).astype(np.float64),
         zscore=joined(1).astype(np.float64),
         row=joined(2).astype(np.int32),
-        beside=joined(3).astype(bool),
+        beside=joined(3).astype(np.int8),
         frame=np.repeat(
             np.asarray([frame for _, frame in found], dtype=np.int32), sizes
         ),
@@ -654,33 +653,38 @@ def _event_catalogue(found: list[tuple[tuple[Any, ...], int]]) -> _DarkEvents:
             np.asarray([event[4] for event in events], dtype=bool), sizes
         ),
         size=sizes,
-        places=np.asarray([event[5] for event in events], dtype=np.int64),
+        places=np.asarray(
+            [event[5] for event in events], dtype=np.int64
+        ).reshape(-1, 2),
     )
 
 
 def _measured_neighbors(
     stacks: list[_DarkStack], *, gain: float
-) -> tuple[float, float]:
-    """How often a pixel directly beside a hit one is hit, and its mean charge.
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """How often a pixel directly beside hit ones is hit, and its mean charge.
 
-    One average event of the article is counted along with those found, so
-    that a stack with very few events still gives a usable share and mean.
+    Each for pixels beside exactly one hit pixel and for those beside two or
+    more.  One average event of the article is counted along with those found,
+    so that a stack with very few events still gives usable values.
     """
 
-    places = _ARTICLE_NEIGHBORS_PER_EVENT
+    places = np.array(_ARTICLE_NEIGHBORS_PER_EVENT)
     hits = places * ParticlePrior.neighbor_probability
     charge = hits * ParticlePrior.neighbor_mean_charge_adu
     charge *= _ARTICLE_GAIN_E_PER_ADU / gain
-    measured = hits
+    measured = hits.copy()
     for stack in stacks:
         events = stack.events
-        places += float(events.places.sum())
-        hits += float(np.count_nonzero(events.beside))
+        places += events.places.sum(axis=0)
         # A charge at the end of the converter's range is a lower bound.
-        usable = events.beside & ~events.at_ceiling & (events.charge_adu > 0.0)
-        charge += float(events.charge_adu[usable].sum())
-        measured += float(np.count_nonzero(usable))
-    return hits / places, charge / measured
+        usable = ~events.at_ceiling & (events.charge_adu > 0.0)
+        for case, of_case in enumerate((events.beside == 1, events.beside > 1)):
+            hits[case] += np.count_nonzero(of_case)
+            charge[case] += events.charge_adu[of_case & usable].sum()
+            measured[case] += np.count_nonzero(of_case & usable)
+    share, mean = hits / places, charge / measured
+    return (float(share[0]), float(share[1])), (float(mean[0]), float(mean[1]))
 
 
 def _pooled_particle_prior(
@@ -694,11 +698,11 @@ def _pooled_particle_prior(
     inner_fraction: float,
     random_seed: int,
 ) -> tuple[ParticlePrior, int, int]:
-    """Stage 3 of Algorithm S1: how often events occur, their size and charge.
+    """Step 3 of Algorithm S1: how often events occur, their size and charge.
 
     The first stack is the one at the exposure in use.  A particle deposits
-    its charge at once, so the charges, the largest event, the pixels beside a
-    hit pixel and the spread over the rows come from the events of all stacks
+    its charge at once, so the charges, the largest event, the pixels beside
+    hit pixels and the spread over the rows come from the events of all stacks
     together.  How often a pixel is hit grows with the exposure and is measured
     in the first stack.
     """
@@ -710,7 +714,7 @@ def _pooled_particle_prior(
         usable = (~events.at_ceiling) & (events.charge_adu > 0.0)
         charge = events.charge_adu[usable]
         # The charge a pixel needed to pass the growth threshold: smaller
-        # charges are missing from the catalogue, and the fit allows for it.
+        # charges are missing from the events, and the fit allows for it.
         threshold = np.minimum(
             3.0 * charge / np.clip(events.zscore[usable], 1e-12, None),
             charge,
@@ -829,7 +833,7 @@ def _profile_residual(
     gain: float,
     maximum_frames: int,
 ) -> np.ndarray:
-    """Median fractional profile residual, for the refinement in Stage 4.
+    """Median fractional profile residual, for the refinement in Step 4.
 
     The inference model carries no term for the optical profile being
     slightly wrong, so a static shape error in P has nowhere to go but the
@@ -865,7 +869,7 @@ def _corrected_profile(
     profile: np.ndarray,
     residual: np.ndarray,
 ) -> np.ndarray:
-    """P' = normalise(max(0, P + rho)) on the existing support."""
+    """P' = normalize(max(0, P + rho)) on the existing support."""
 
     profile = np.asarray(profile, dtype=np.float64)
     support = profile > 0.0
@@ -931,8 +935,8 @@ def calibrate_image(
 
     ``other_dark_frames_adu`` are closed-shutter stacks at other exposures.
     Their events are pooled with those of ``dark_frames_adu`` for the size
-    and the charge of events, and for how often a pixel directly beside a hit
-    pixel is hit as well.
+    and the charge of events, and for how often a pixel directly beside one hit
+    pixel, or beside two or more, is hit as well.
 
     ``trace_center_rows`` gives the center of the lit rows in each column, for
     a caller who has located it otherwise, such as with a white-light source
@@ -1093,7 +1097,7 @@ def calibrate_image(
     master = own_dark.master_adu
     dark_variance = own_dark.variance_adu2
 
-    # Stage 4 of Algorithm S1.  All light in the sample frames, then the part
+    # Step 4 of Algorithm S1.  All light in the sample frames, then the part
     # that grows with the exposure.
     all_light = _average_light(
         "sample_profile_frames_adu",
@@ -1103,7 +1107,8 @@ def calibrate_image(
         offset_stride=stride,
     )
     readout_light_left = False
-    if not np.any(instrument_background):
+    background_measured = bool(np.any(instrument_background))
+    if not background_measured:
         # whatever number of rows the caller wants to use
         instrument_background = estimate_readout_light(
             all_light, usual_half_width(n_rows)
@@ -1159,20 +1164,24 @@ def calibrate_image(
         if longest_amount.sum() > amount.sum():
             profile = weight * profile + (1.0 - weight) * longest_profile
 
-    # The light outside the trace adds its shot noise to every pixel.  The
-    # instrumental background is light too: it is subtracted from the signal,
-    # but its shot noise stays.  The dark image is mostly the electronic
-    # offset, which carries no shot noise.
-    level = np.clip(column_level(all_light, trace_mask, profile_width), 0.0, None)
-    # Light collected during the readout lies only on rows read after the lit
-    # ones.  Where those are the minority the column's level misses it, so a
-    # pixel gets at least the shot noise of its own background.
-    own_background = diffuse[None, :] + ndi.uniform_filter1d(
-        instrument_background, profile_width, axis=1, mode="nearest"
-    )
-    detector_variance = (
-        dark_variance + np.maximum(level[None, :], own_background) / gain
-    )
+    # The instrumental background is light: it is subtracted from the signal,
+    # but its shot noise stays.  A single exposure gives only an estimate of it,
+    # and light that the estimate leaves outside the trace counts as well.  The
+    # dark image is mostly the electronic offset, which carries no shot noise.
+    light_outside = instrument_background
+    if not background_measured:
+        light_outside = light_outside + diffuse[None, :]
+    detector_variance = dark_variance + np.clip(light_outside, 0.0, None) / gain
+    if background_measured:
+        _check_other_light(
+            diffuse,
+            amount,
+            detector_variance,
+            trace_mask,
+            gain=gain,
+            minimum_snr=minimum_snr,
+            full_snr=full_snr,
+        )
     optical_template = np.clip(own_light - diffuse[None, :], 0.0, None) * trace_mask
     numerator = np.sum(profile * optical_template / detector_variance, axis=0)
     denominator = np.sum(profile * profile / detector_variance, axis=0)
@@ -1277,6 +1286,46 @@ def _check_lit_rows(
     _warn_caller(message)
 
 
+def _check_other_light(
+    level: np.ndarray,
+    amount: np.ndarray,
+    variance: np.ndarray,
+    trace_mask: np.ndarray,
+    *,
+    gain: float,
+    minimum_snr: float,
+    full_snr: float,
+) -> None:
+    """Warn of light on all rows that a measured background does not hold.
+
+    Such light grows with the exposure.  ``level`` is its amount in a pixel,
+    and ``amount`` the light of the sample, one value per column each.  The
+    noise, of ``variance``, leaves it out, so that it passes for particle
+    charge on the lit rows of a column with little light from the sample.
+    """
+
+    noise = np.sqrt(np.median(variance, axis=0))
+    weight = own_profile_weight(
+        amount,
+        variance + np.clip(level, 0.0, None) / gain,
+        trace_mask,
+        minimum_snr=minimum_snr,
+        full_snr=full_snr,
+    )
+    exposed = (weight < 0.5) & (level > _MUCH_OTHER_LIGHT * noise)
+    if np.mean(exposed) <= 0.01:
+        return
+    _warn_caller(
+        f"in {np.count_nonzero(exposed)} weakly lit columns the rows outside "
+        f"the spectrum hold about {np.median(level[exposed]):.0f} ADU per pixel "
+        "of light that grows with the exposure, such as room light; on the lit "
+        "rows it can be taken for particle charge, and events in these columns "
+        "can be left uncorrected; keep such light off the detector, and check "
+        "that each pair in exposure_series is in the order (closed_shutter, "
+        "open_shutter)"
+    )
+
+
 def _detector_map(
     name: str,
     values: np.ndarray,
@@ -1300,13 +1349,13 @@ def _fill_missing(
     values: np.ndarray,
     fallback: np.ndarray | None,
 ) -> np.ndarray:
-    """Fill nonfinite columns by neighbouring interpolation, then by fallback.
+    """Fill nonfinite columns by neighboring interpolation, then by fallback.
 
-    The order matters.  Interpolation from the stack's own finite neighbours
+    The order matters.  Interpolation from the stack's own finite neighbors
     comes first, and the fallback serves only the columns interpolation
     cannot reach -- which is all of them when no column of the stack is
     usable.  A column saturated or nonfinite in every frame therefore
-    inherits the local level of its neighbours rather than the pedestal of a
+    inherits the local level of its neighbors rather than the pedestal of a
     different acquisition.
     """
 
@@ -1559,7 +1608,7 @@ def _projected_stack_events(
     """Frame index, first column and per-column charge of each usable event.
 
     An event is a connected group of pixels above ``growth_sigma`` that holds
-    at least one pixel above ``seed_sigma``; diagonal neighbours connect.  Its
+    at least one pixel above ``seed_sigma``; diagonal neighbors connect.  Its
     charge above the dark level is summed down the rows, which is what full
     vertical binning does before readout.  An event is dropped if it reaches
     the detector edge or if the rectangle it spans holds a saturated pixel:
@@ -1646,7 +1695,7 @@ def project_image_events(
 
     The noise scale of each pixel comes from up to ``pilot_frames`` frames of
     its stack.  Give each stack at least 300 frames and leave ``pilot_frames``
-    at 300 or more: with fewer, read noise can be reported as small particle
+    at 300 or more: with fewer, read noise can be taken for small particle
     events, and a warning says so.  Values that are not finite count as
     missing frames at their pixel, so a stack that was only partly written
     draws the same warning.
@@ -1715,7 +1764,7 @@ def project_image_events(
             f"the noise scale of an image-mode dark stack rests on "
             f"{fewest_scale_frames} frame"
             f"{'' if fewest_scale_frames == 1 else 's'}; below "
-            f"{_RELIABLE_PILOT_FRAMES}, read noise can be reported as small "
+            f"{_RELIABLE_PILOT_FRAMES}, read noise can be taken for small "
             "particle events. "
             + ". ".join(remedies)
         )

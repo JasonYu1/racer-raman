@@ -65,7 +65,7 @@ def _dark_settings():
 
 
 def test_pilot_selection_is_evenly_spaced_and_odd():
-    """Stage 2: the master dark comes from N_pilot evenly spaced frames."""
+    """Step 2: the master dark comes from N_pilot evenly spaced frames."""
 
     index = cal._evenly_spaced_indices(1000, 31)
     assert index.size == 31, index.size
@@ -77,7 +77,7 @@ def test_pilot_selection_is_evenly_spaced_and_odd():
 
 
 def test_offsets_use_the_decimated_grid():
-    """Stage 2: offsets are medians over every eighth row and column."""
+    """Step 2: offsets are medians over every eighth row and column."""
 
     rng = np.random.default_rng(1)
     frames = rng.normal(100.0, 5.0, (6, 64, 64))
@@ -92,7 +92,7 @@ def test_offsets_use_the_decimated_grid():
 
 
 def test_finite_pilot_factor_is_applied():
-    """Stage 2: the pilot-median inflation 1 + pi/(2 N_pilot) is removed."""
+    """Step 2: the pilot-median inflation 1 + pi/(2 N_pilot) is removed."""
 
     dark, _ = _detector()
     stack = cal._measure_dark_stack("dark", dark, _dark_settings())
@@ -103,42 +103,45 @@ def test_finite_pilot_factor_is_applied():
     # Undoing the division must land near the raw clipped second moment.
     assert np.median(variance) * factor > np.median(variance)
     assert np.all(scale >= 0.5)
+    # the median of all pixels is the least, so half of them have it
+    assert np.mean(variance == variance.min()) >= 0.5
 
 
-def test_shot_term_uses_the_diffuse_level_not_the_dark_pedestal():
-    """Stage 4: V^det gains [b_x]_+/g, built from the diffuse photo level.
+def test_the_background_of_each_pixel_adds_its_shot_noise():
+    """Main Methods: V^det gains [B^inst]_+/g, pixel by pixel.
 
-    The dark pedestal is not a photo signal and carries no shot noise. Adding
-    it instead inflates the detector variance by roughly PEDESTAL/DIFFUSE.
+    B^inst is light: subtracting it does not remove its shot noise.  The dark
+    pedestal is not light and adds none.
     """
 
     dark, sample = _detector()
-    calibration = calibrate_image(dark, sample, BACKGROUND)
-    detector_variance = np.asarray(
-        calibration.model.support_detector_variance_adu2, dtype=float)
-    dark_variance = float(np.median(calibration.dark_variance_adu2))
+    light = np.random.default_rng(11).normal(40.0, 30.0, (ROWS, COLUMNS))
+    for gain in (GAIN, 1.4):
+        calibration = calibrate_image(
+            dark, sample + light, light, gain_e_per_adu=gain)
+        model = calibration.model
+        pixels = model.support_y, model.support_x
+        assert np.any(light[pixels] < 0.0) and np.any(light[pixels] > 80.0)
+        expected = (calibration.dark_variance_adu2
+                    + np.maximum(light, 0.0) / gain)[pixels]
+        assert np.allclose(
+            model.support_detector_variance_adu2, expected, rtol=1.0e-12)
 
-    specified = dark_variance + DIFFUSE / GAIN
-    wrong = dark_variance + PEDESTAL / GAIN
-    median = float(np.median(detector_variance))
-    assert abs(median - specified) < 0.5 * specified, (
-        "detector variance %.1f is not the specified %.1f "
-        "(the dark-pedestal version would be %.1f)" % (median, specified, wrong))
 
-
-def test_subtracted_background_still_adds_its_shot_noise():
-    """B^inst is light: subtracting it must not remove its shot noise."""
+def test_one_exposure_counts_all_light_outside_the_trace():
+    """Nothing measures then how much of it grows with the exposure."""
 
     dark, sample = _detector()
-    bright = 160.0
-    plain = calibrate_image(
-        dark, sample, np.zeros((ROWS, COLUMNS)), gain_e_per_adu=GAIN)
-    lit = calibrate_image(
-        dark, sample + bright, np.full((ROWS, COLUMNS), bright),
-        gain_e_per_adu=GAIN)
-    added = (np.median(lit.model.support_detector_variance_adu2)
-             - np.median(plain.model.support_detector_variance_adu2))
-    assert abs(added - bright / GAIN) < 0.02 * bright / GAIN, added
+    for bright in (0.0, 160.0):
+        calibration = calibrate_image(
+            dark, sample + bright, np.zeros((ROWS, COLUMNS)),
+            gain_e_per_adu=GAIN)
+        model = calibration.model
+        added = (model.support_detector_variance_adu2
+                 - calibration.dark_variance_adu2[model.support_y, model.support_x])
+        expected = (DIFFUSE + bright) / GAIN
+        assert np.abs(added - expected).max() < 1.0 / GAIN + 0.02 * expected, (
+            bright, added.min(), added.max(), expected)
 
 
 def _series(level: np.ndarray) -> dict:
@@ -198,7 +201,7 @@ def test_exposure_series_is_used_and_checked():
 
 
 def test_profile_support_respects_the_relative_floor():
-    """Stage 4: rows below 0.002 of the column maximum are discarded."""
+    """Step 4: rows below 0.002 of the column maximum are discarded."""
 
     dark, sample = _detector()
     calibration = calibrate_image(dark, sample, BACKGROUND)
@@ -214,7 +217,7 @@ def test_profile_support_respects_the_relative_floor():
 
 
 def test_charge_prior_selects_its_component_count():
-    """Stage 3: K is chosen on held-out pixels, not fixed at four."""
+    """Step 3: K is chosen on held-out pixels, not fixed at four."""
 
     dark, sample = _detector()
     prior = calibrate_image(dark, sample, BACKGROUND).model.particle_prior
@@ -227,7 +230,7 @@ def test_charge_prior_selects_its_component_count():
 
 
 def test_profile_residual_is_zero_for_a_perfect_profile():
-    """Stage 4: a frame that is exactly P*S leaves nothing to correct."""
+    """Step 4: a frame that is exactly P*S leaves nothing to correct."""
 
     dark, sample = _detector()
     calibration = calibrate_image(dark, sample, BACKGROUND)
@@ -244,7 +247,7 @@ def test_profile_residual_is_zero_for_a_perfect_profile():
 
 
 def test_profile_residual_recovers_an_injected_shape_error():
-    """Stage 4: a static shape error is measured, not read as charge."""
+    """Step 4: a static shape error is measured, not read as charge."""
 
     dark, sample = _detector()
     calibration = calibrate_image(dark, sample, BACKGROUND)
@@ -276,13 +279,13 @@ def test_profile_residual_recovers_an_injected_shape_error():
     after = float(np.abs(corrected - truth)[support].sum())
     assert after < before, "correction did not move toward truth (%.4g -> %.4g)" % (
         before, after)
-    # and every column still normalises
+    # and every column still normalizes
     totals = corrected.sum(axis=0)
     assert np.allclose(totals[totals > 0], 1.0, atol=1e-9)
 
 
 def test_row_prior_is_gaussian_smoothed_and_bounded():
-    """Stage 3: a Gaussian of sigma_pi rows, then the calibrated bounds."""
+    """Step 3: a Gaussian of sigma_pi rows, then the calibrated bounds."""
 
     dark, sample = _detector()
     prior = calibrate_image(dark, sample, BACKGROUND).model.particle_prior
@@ -301,18 +304,21 @@ def test_row_prior_is_gaussian_smoothed_and_bounded():
 
 
 def test_the_pixels_directly_beside_a_hit_pixel_are_counted():
-    """Stage 3: above, below, left and right, as far as the detector reaches."""
+    """Step 3: above, below, left and right, as far as the detector reaches."""
 
+    # each time beside exactly one hit pixel, and beside two or more
     for pixels, places, hit in (
-        ([(2, 2)], 4, 0),
-        ([(5, 2), (5, 3), (6, 2), (6, 3)], 12, 4),
+        ([(2, 2)], [4, 0], [0, 0]),
+        ([(5, 2), (5, 3), (6, 2), (6, 3)], [8, 4], [0, 4]),
         # the place inside the corner is beside two of the pixels, but one place
-        ([(5, 9), (5, 10), (5, 11), (6, 11)], 13, 4),
+        ([(5, 9), (5, 10), (5, 11), (6, 11)], [10, 3], [2, 2]),
         # joined at a corner only: one event, no pixel directly beside another
-        ([(9, 2), (10, 3)], 6, 0),
+        ([(9, 2), (10, 3)], [4, 2], [0, 0]),
+        # the place in the middle is beside all four
+        ([(4, 8), (5, 7), (5, 9), (6, 8)], [4, 5], [0, 0]),
         # at the edge of the detector, and in its corner
-        ([(0, 8), (0, 9)], 6, 2),
-        ([(13, 15)], 2, 0),
+        ([(0, 8), (0, 9)], [6, 0], [2, 0]),
+        ([(13, 15)], [2, 0], [0, 0]),
     ):
         frame = np.zeros((14, 16))
         frame[tuple(np.transpose(pixels))] = 900.0
@@ -321,40 +327,49 @@ def test_the_pixels_directly_beside_a_hit_pixel_are_counted():
         events = cal._event_catalogue([(event, 7)])
         assert events.size.tolist() == [len(pixels)], pixels
         assert events.places.tolist() == [places], (pixels, events.places)
-        assert np.count_nonzero(events.beside) == hit, (pixels, events.beside)
+        found = [int((events.beside == 1).sum()), int((events.beside > 1).sum())]
+        assert found == hit, (pixels, events.beside)
         assert events.frame.tolist() == [7] * len(pixels)
 
 
 def test_the_share_and_the_charge_beside_a_hit_pixel_are_measured():
-    """Stage 3: pi_N and mu_N, with one average event of the article added.
+    """Step 3: pi_N and mu_N, with one average event of the article added.
 
-    Each of the ten events covers 3 x 2 pixels: 16 places directly beside a
-    hit pixel, 6 of them hit.  A lone hit pixel has four places, none of them
-    hit.  The added event has 20 places and 1,662 ADU.
+    Each of the ten events covers 3 x 2 pixels: each of these is beside two or
+    three others, and ten more places are beside one.  A lone hit pixel has
+    four places beside it, none of them hit.  Of a pair, each pixel is beside
+    one, as are six more places.  The added event has 11 places beside one of
+    its pixels and 9 beside two or more.
     """
 
     dark, sample = _detector()
     dark[0, 40, 8] += 5000.0
+    dark[1, 50, 30:32] += 1700.0
     charges = 900.0 + 80.0 * np.arange(10)
-    share = (0.39 * 20.0 + 60.0) / (20.0 + 160.0 + 4.0)
-    for options, article, usable in (
-        ({}, 1662.0, charges),
+    share = ((0.12 * 11.0 + 2.0) / (11.0 + 100.0 + 4.0 + 8.0),
+             (0.72 * 9.0 + 60.0) / (9.0 + 60.0))
+    for options, scale, pair, usable in (
+        ({}, 1.0, 2.0, charges),
         # the camera of the article has 0.7 electrons per ADU
-        ({"gain_e_per_adu": 1.4}, 831.0, charges),
+        ({"gain_e_per_adu": 1.4}, 0.5, 2.0, charges),
         # a charge at the end of the range is only a lower bound
-        ({"charge_ceiling_adu": PEDESTAL + 1500.0}, 1662.0, charges[:8]),
+        ({"charge_ceiling_adu": PEDESTAL + 1500.0}, 1.0, 0.0, charges[:8]),
     ):
         prior = calibrate_image(
             dark, sample, BACKGROUND, **options).model.particle_prior
-        assert abs(prior.neighbor_probability - share) < 1.0e-12, options
-        hit = 6.0 * usable.size
-        expected = (7.8 * article + hit * usable.mean()) / (7.8 + hit)
-        assert abs(prior.neighbor_mean_charge_adu - expected) < 3.0, (
-            options, prior.neighbor_mean_charge_adu, expected)
+        assert np.allclose(
+            prior.neighbor_probability, share, rtol=1.0e-12), options
+        for found, article, added, hit, mean in zip(
+            prior.neighbor_mean_charge_adu, (964.0, 1799.0),
+            (0.12 * 11.0, 0.72 * 9.0), (pair, 6.0 * usable.size),
+            (1700.0, usable.mean()), strict=True,
+        ):
+            expected = (added * article * scale + hit * mean) / (added + hit)
+            assert abs(found - expected) < 5.0, (options, found, expected)
 
 
 def test_maximum_event_pixels_is_required():
-    """Stage 8: A_max is calibrated, so there is no permissive sentinel."""
+    """Step 8: A_max is calibrated, so there is no permissive sentinel."""
 
     from racer_raman.image import ParticlePrior
 

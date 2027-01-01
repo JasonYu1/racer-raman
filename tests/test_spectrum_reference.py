@@ -7,7 +7,7 @@ pytest collect it if that is ever added.
 The subject is ``_fill_missing``, which supplies a level for columns that no
 frame of a stack can measure -- saturated or nonfinite in every frame. Two
 orders are possible and they disagree: interpolate from the stack's own
-finite neighbours and fall back only for what remains, or substitute the
+finite neighbors and fall back only for what remains, or substitute the
 fallback first and interpolate only what the fallback cannot cover. The
 reference implementation in this file is the first order, which is what the
 method of record uses; the fallback is the closed-shutter dark, whose
@@ -38,7 +38,7 @@ def _record_order(
     values: np.ndarray,
     fallback: np.ndarray | None,
 ) -> np.ndarray:
-    """Interpolate from finite neighbours first, fall back for the rest."""
+    """Interpolate from finite neighbors first, fall back for the rest."""
 
     result = np.asarray(values, dtype=float).copy()
     finite = np.isfinite(result)
@@ -137,7 +137,7 @@ def test_reference_master_interpolates_an_always_saturated_column() -> None:
     """The reference master must not inherit the dark pedestal.
 
     Column 32 is saturated in every frame of the open-shutter stack, so no
-    frame measures it. Its neighbours sit at the open level, roughly forty
+    frame measures it. Its neighbors sit at the open level, roughly forty
     times the dark pedestal, which makes the two fill orders trivially
     distinguishable.
     """
@@ -163,14 +163,14 @@ def test_reference_master_interpolates_an_always_saturated_column() -> None:
     neighbourhood = float(np.median(filled.master_adu[[30, 31, 33, 34]]))
     if abs(level - neighbourhood) > 200.0:
         raise AssertionError(
-            "the always-saturated column took %.1f ADU while its neighbours "
+            "the always-saturated column took %.1f ADU while its neighbors "
             "sit at %.1f ADU; the dark pedestal is %.1f"
             % (level, neighbourhood, DARK_PEDESTAL)
         )
     if abs(level - DARK_PEDESTAL) < 1000.0:
         raise AssertionError(
             "the always-saturated column inherited the dark pedestal (%.1f "
-            "ADU) instead of its neighbours' level" % level
+            "ADU) instead of its neighbors' level" % level
         )
 
 
